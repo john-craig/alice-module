@@ -62,6 +62,9 @@ alice switch \
 | `--target <dir>` | `-t` | Target directory to provision. Defaults to `.`. |
 | `--name <name>` | `-n` | Workspace name key. Defaults to the first key in `workspaces`. |
 | `--system <sys>` | `-s` | Nix system string. Defaults to `builtins.currentSystem`. |
+| `--native` | | Force `workspace.native = true`, overriding the module declaration. |
+| `--no-native` | | Force `workspace.native = false`, overriding the module declaration. |
+| `--host-binaries <file>` | | Path to the host binaries manifest. Defaults to `.alice/host-binaries` in the target directory. |
 | `--help` | `-h` | Show usage. |
 
 ---
@@ -358,6 +361,42 @@ Entries merged into `.bob/mcp.json`.
 Nix packages whose executables are symlinked into `.local/bin/` in the target
 directory.
 
+**Not permitted when `workspace.native = false`** — packages require Nix store
+paths which are unavailable in non-native mode.
+
+### `workspace.native`
+
+| | |
+|---|---|
+| **Type** | `bool` |
+| **Default** | `true` |
+
+Declares whether the workspace assumes host-native tooling and a Nix store are
+available on the target host.  Set to `false` for environments where the Nix
+store is absent — containers, restricted CI runners, or remote hosts without Nix.
+
+When `false`, the engine enforces at evaluation time that the workspace does not
+reference any Nix store paths (packages, `source`-based files, or store-path
+MCP commands).  See [Non-native workspaces](#non-native-workspaces) for details.
+
+### `workspace.assertHostBinaries`
+
+| | |
+|---|---|
+| **Type** | `listOf str` |
+| **Default** | `[]` |
+
+A list of short executable names (e.g. `"node"`, `"npx"`) that the workspace
+depends on when running in non-native mode.  At provision time (`alice switch`),
+alice reads a host binaries manifest and verifies every name in this list is
+present before writing any files.
+
+This option is only meaningful when `workspace.native = false`.  When
+`native = true`, a non-empty list produces a warning but has no other effect.
+
+See [Non-native workspaces](#non-native-workspaces) for the manifest format and
+how `--host-binaries` interacts with this option.
+
 ### `fileEntry` submodule
 
 | Field | Type | Default | Description |
@@ -420,6 +459,126 @@ script has two Nix expression files baked in at build time:
 
 This is the same evaluation model as `home-manager switch`: the host's Nix
 daemon does the building; the CLI is a thin driver that orchestrates it.
+
+---
+
+## Non-native workspaces
+
+By default, `workspace.native = true` and the workspace is free to reference
+any Nix store path — packages, `source`-based files, store-path MCP server
+commands, and so on.
+
+Set `workspace.native = false` to declare that the target host does **not** have
+a Nix store.  This is the right choice for containers, remote machines without
+Nix, and restricted CI environments.
+
+### What `native = false` blocks
+
+The Nix module enforces these constraints at evaluation time:
+
+| Constraint | Error if violated |
+|---|---|
+| `workspace.packages` must be `[]` | Packages require Nix store paths |
+| `workspace.file`, `workspace.bob.rules`, `workspace.bob.skills` entries must use `text`, not `source` | `source` copies from the Nix store |
+| MCP server `command` must not start with `/nix/store/` | Store-path executables are unavailable |
+| MCP server `command` (non-store path) must appear in `workspace.assertHostBinaries` | Undeclared host binary dependency |
+
+### Declaring host binary dependencies
+
+Non-native stdio MCP servers use host-installed executables (e.g. `"npx"`).
+Declare every such executable in `workspace.assertHostBinaries`:
+
+```nix
+workspaces."my-workspace" = {
+  workspace.native = false;
+
+  workspace.assertHostBinaries = [ "npx" ];
+
+  workspace.bob.mcpServers.my-tool = {
+    command = "npx";
+    args    = [ "-y" "my-tool@latest" ];
+  };
+};
+```
+
+Alice verifies these names against a host binaries manifest before provisioning.
+
+### Host binaries manifest
+
+The manifest is a plain text file with one executable name per line:
+
+```
+node
+npx
+python3
+```
+
+**Default path:** `.alice/host-binaries` inside the target directory.
+
+Generate it on a target host with:
+
+```bash
+ls /usr/local/bin /usr/bin /bin | sort -u > .alice/host-binaries
+```
+
+Or, to list only specific binaries you know are installed:
+
+```bash
+printf 'node\nnpx\n' > .alice/host-binaries
+```
+
+Override the path at invocation time with `--host-binaries`:
+
+```bash
+alice switch --no-native --host-binaries /etc/alice/host-binaries
+```
+
+### Overriding `workspace.native` at the CLI
+
+Use `--no-native` or `--native` to override the module declaration without
+editing the workspace file — useful for testing or CI:
+
+```bash
+# Force non-native mode regardless of what the workspace declares
+alice switch --no-native
+
+# Force native mode and skip manifest checks
+alice switch --native
+
+# Non-native with a shared manifest
+alice switch --no-native --host-binaries /shared/host-binaries
+```
+
+When neither flag is passed, the value declared in the workspace module is used.
+If `workspace.native` is absent, it defaults to `true`.
+
+### Example: text-only non-native workspace
+
+```nix
+{ pkgs, workspaces, utils }:
+{
+  workspaces."minimal-remote" = {
+    workspace.native = false;
+
+    workspace.assertHostBinaries = [ "npx" ];
+
+    workspace.file."README.md" = ''
+      # Remote workspace — no Nix required
+    '';
+
+    workspace.bob.rules."my-rules.md" = {
+      text = builtins.readFile ./rules/my-rules.md;
+    };
+
+    workspace.bob.mcpServers.open-websearch = {
+      command     = "npx";
+      args        = [ "-y" "open-websearch@latest" ];
+      env         = { MODE = "stdio"; };
+      alwaysAllow = [ "search" ];
+    };
+  };
+}
+```
 
 ---
 
