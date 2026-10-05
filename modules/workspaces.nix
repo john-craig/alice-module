@@ -621,7 +621,9 @@ in
   mkWorkspace = name: moduleFile:
     let
       returned    = (import moduleFile) { inherit pkgs utils; workspaces = {}; };
-      configBlock = returned.workspaces.${name};
+      raw         = returned.workspaces.${name};
+      inlineModules = raw.extraModules or [];
+      configBlock = builtins.removeAttrs raw [ "extraModules" ];
     in
-    bindWorkspaceConfig name configBlock [] pkgs;
+    bindWorkspaceConfig name configBlock inlineModules pkgs;
 }
