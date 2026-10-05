@@ -12,6 +12,17 @@
   workspaces."sample-workspace" = {
 
     # -------------------------------------------------------------------------
+    # extraModules
+    #
+    # Additional NixOS-style modules that extend the workspace option schema.
+    # Each entry may be a path to a module file or an inline module function.
+    # Modules declared here are injected into lib.evalModules alongside the
+    # built-in workspaceOptions, making their option namespaces available in
+    # this config block.
+    # -------------------------------------------------------------------------
+    extraModules = [ ../modules/git-tools.nix ];
+
+    # -------------------------------------------------------------------------
     # workspace.gitTools
     #
     # Options declared by the injected git-tools NixOS module.  The module

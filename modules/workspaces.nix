@@ -584,16 +584,32 @@ in
   # Returns a workspace configuration object (see buildWorkspaceConfig above).
   # Use this to populate `workspaceConfigurations` flake outputs.
   #
-  # `extraModules` is an optional list of NixOS-style module paths/functions
-  # that extend the option schema.  Defaults to [].
+  # `extraModules` may be supplied in two ways (both are merged):
+  #
+  #   1. Inside the workspace closure:
+  #        workspaces."my-ws" = {
+  #          extraModules = [ ./my-module.nix ];
+  #          workspace.file."hello.txt" = "hello";
+  #        };
+  #
+  #   2. At call time (legacy / external injection):
+  #        engine.mkWorkspaceConfig "my-ws" ./workspace.nix
+  #          { extraModules = [ ./my-module.nix ]; }
+  #
+  # Both lists are concatenated; either may be empty.
   # ---------------------------------------------------------------------------
   mkWorkspaceConfig = name: moduleFile:
     { extraModules ? [] }:
     let
-      returned    = (import moduleFile) { inherit pkgs utils; workspaces = {}; };
-      configBlock = returned.workspaces.${name};
+      returned = (import moduleFile) { inherit pkgs utils; workspaces = {}; };
+      raw      = returned.workspaces.${name};
+
+      inlineModules = raw.extraModules or [];
+      configBlock   = builtins.removeAttrs raw [ "extraModules" ];
+
+      allExtraModules = inlineModules ++ extraModules;
     in
-    buildWorkspaceConfig name configBlock extraModules;
+    buildWorkspaceConfig name configBlock allExtraModules;
 
   # ---------------------------------------------------------------------------
   # mkWorkspace — system-bound legacy entry point.

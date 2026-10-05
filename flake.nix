@@ -125,7 +125,7 @@
           sample-workspace =
             engine.mkWorkspaceConfig "sample-workspace"
               ./examples/sample-workspace/default.nix
-              { extraModules = [ ./examples/modules/git-tools.nix ]; };
+              {};
 
           # ------------------------------------------------------------------
           # extended-workspace — demonstrates the .override pattern.
@@ -150,10 +150,10 @@
           mkWs      = engine.mkWorkspace;
           mkWsCfg   = engine.mkWorkspaceConfig;
 
-          # sample-workspace uses the git-tools extra module.
+          # sample-workspace uses the git-tools extra module (declared in the closure).
           sampleWsCfg = mkWsCfg "sample-workspace"
             ./examples/sample-workspace/default.nix
-            { extraModules = [ ./examples/modules/git-tools.nix ]; };
+            {};
         in
         {
           # ------------------------------------------------------------------
@@ -663,6 +663,62 @@
             echo "PASS: workspace-sample-workspace-print verified"
             touch $out
           '';
+
+          # ------------------------------------------------------------------
+          # downstream-workspace-evaluates
+          #
+          # Validates the inline extraModules mechanic: a workspace closure
+          # that declares extraModules = [ <path> ] inside its attrset has
+          # those modules spliced out by the engine before evalModules and
+          # merged with any caller-supplied extraModules.
+          #
+          # The workspace module file is constructed inline (pkgs.writeText)
+          # with the upstream module path baked in as a store path — this
+          # keeps the check pure while exercising the same engine code path
+          # that downstream-workspace/workspace.nix exercises at runtime.
+          # builtins.getFlake in workspace.nix is validated manually / impure;
+          # the check here focuses on engine correctness.
+          # ------------------------------------------------------------------
+          downstream-workspace-evaluates =
+            let
+              upstreamSampleModule = ./examples/upstream-flake/modules/sample.nix;
+
+              wsFile = pkgs.writeText "downstream-workspace-test.nix" ''
+                { pkgs, workspaces, utils }:
+                {
+                  workspaces."downstream-workspace" = {
+                    extraModules = [ ${builtins.toString upstreamSampleModule} ];
+                    workspace.upstreamSample.enable = true;
+                    workspace.file."README.md" = {
+                      dontIgnore = true;
+                      text = "downstream-workspace check\n";
+                    };
+                  };
+                }
+              '';
+
+              wsEngine = import ./modules/workspaces.nix {
+                inherit pkgs;
+                flakeRoot = self;
+              };
+
+              wsCfg = wsEngine.mkWorkspaceConfig
+                "downstream-workspace"
+                wsFile
+                {};
+            in
+            pkgs.runCommand "downstream-workspace-evaluates" {} ''
+              # Force evaluation of .config to confirm the full pipeline succeeds.
+              echo "upstream module enabled: ${builtins.toJSON wsCfg.config.upstreamSample.enable}"
+
+              if [ "${builtins.toJSON wsCfg.config.upstreamSample.enable}" != "true" ]; then
+                echo "FAIL: workspace.upstreamSample.enable was not set to true"
+                exit 1
+              fi
+
+              echo "PASS: downstream-workspace-evaluates verified"
+              touch $out
+            '';
         }
       );
 
