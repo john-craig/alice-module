@@ -94,7 +94,7 @@ install_nix_linux() {
     die "sudo is required for multi-user Nix installation but was not found."
   fi
 
-  curl -fsSL https://nixos.org/nix/install | sh -s -- --daemon
+  curl -fsSL https://nixos.org/nix/install | sh -s -- --daemon --extra-conf "experimental-features = nix-command flakes"
 
   # Source the daemon profile so `nix` is on PATH for the rest of this script
   # shellcheck disable=SC1091
@@ -166,41 +166,40 @@ INSTRUCTIONS
 }
 
 # ---------------------------------------------------------------------------
-# macOS — nix-darwin
+# macOS — step 1: install Nix itself
 # ---------------------------------------------------------------------------
 install_nix_macos() {
-  local nix_just_installed=0
-
-  # ── Step 1: Install Nix itself if absent ──────────────────────────────────
   if nix_is_installed; then
     info "Nix is already installed ($(nix --version)). Skipping Nix install."
-  else
-    info "Installing Nix on macOS …"
-
-    if ! command -v curl >/dev/null 2>&1; then
-      die "curl is required but not found."
-    fi
-
-    # The official Nix installer; uses --daemon on macOS (multi-user)
-    curl -fsSL https://nixos.org/nix/install | sh -s -- --daemon
-
-    # Source the Nix profile for the remainder of this session
-    # shellcheck disable=SC1091
-    if [ -f '/nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh' ]; then
-      # shellcheck disable=SC1091
-      . '/nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh'
-    fi
-
-    if ! nix_is_installed; then
-      die "Nix installation completed but 'nix' is still not on PATH.\n\
-Please open a new shell and re-run this script."
-    fi
-
-    success "Nix installed successfully ($(nix --version))."
-    nix_just_installed=1
+    return
   fi
 
-  # ── Step 2: Install nix-darwin if absent ─────────────────────────────────
+  info "Installing Nix on macOS …"
+
+  if ! command -v curl >/dev/null 2>&1; then
+    die "curl is required but not found."
+  fi
+
+  curl -fsSL https://nixos.org/nix/install | sh -s -- --daemon --extra-conf "experimental-features = nix-command flakes"
+
+  # shellcheck disable=SC1091
+  if [ -f '/nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh' ]; then
+    # shellcheck disable=SC1091
+    . '/nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh'
+  fi
+
+  if ! nix_is_installed; then
+    die "Nix installation completed but 'nix' is still not on PATH.\n\
+Please open a new shell and re-run this script."
+  fi
+
+  success "Nix installed successfully ($(nix --version))."
+}
+
+# ---------------------------------------------------------------------------
+# macOS — step 2: install nix-darwin (requires nix-command flake enabled)
+# ---------------------------------------------------------------------------
+install_nix_darwin() {
   if command -v darwin-rebuild >/dev/null 2>&1; then
     info "nix-darwin is already installed. Skipping."
     return
@@ -208,13 +207,8 @@ Please open a new shell and re-run this script."
 
   info "Installing nix-darwin …"
 
-  # Ensure the nix-darwin channel / flake registry entry is available
-  if [ "$nix_just_installed" -eq 1 ] || ! nix registry list 2>/dev/null | grep -q "flake:darwin"; then
-    nix registry add darwin github:nix-darwin/nix-darwin 2>/dev/null || true
-  fi
+  nix registry add darwin github:nix-darwin/nix-darwin 2>/dev/null || true
 
-  # Bootstrap nix-darwin using the flake-based installer
-  # (idempotent — nix-darwin checks if it is already the active system)
   nix run nix-darwin -- installer
 
   if ! command -v darwin-rebuild >/dev/null 2>&1; then
@@ -330,6 +324,8 @@ EOF
 # Main
 # ---------------------------------------------------------------------------
 main() {
+  confirm_approval
+
   local os
   os="$(detect_os)"
   info "Detected platform: ${os}"
@@ -347,8 +343,35 @@ main() {
   esac
 
   ensure_flakes_enabled
+
+  if [ "$os" = "macos" ]; then
+    install_nix_darwin
+  fi
+
   install_alice
   print_next_steps
+}
+
+confirm_approval() {
+  printf "${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}\n"
+  printf "${BOLD}  Important: Open Source Software Notice${RESET}\n"
+  printf "${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}\n"
+  printf "\n"
+  printf "This installer will install Nix (https://nixos.org), an open source\n"
+  printf "package manager, onto your system.\n"
+  printf "\n"
+  printf "Installing open source software may require prior approval from your\n"
+  printf "manager depending on your organization's policies.\n"
+  printf "\n"
+  printf "Have you obtained approval from your manager to install Nix? [y/N] "
+
+  local answer
+  read -r answer </dev/tty
+  case "$answer" in
+    [yY]|[yY][eE][sS]) ;;
+    *) die "Installation cancelled. Please obtain manager approval before re-running this script." ;;
+  esac
+  printf "\n"
 }
 
 main "$@"
