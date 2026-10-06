@@ -3,7 +3,7 @@
 #
 # Supported platforms
 # -------------------
-#   Linux   — multi-user Nix installation via https://nixos.org/download/
+#   Linux   — single-user Nix installation by default (multi-user if already present)
 #   macOS   — multi-user Nix installation via https://nixos.org/download/
 #   Windows — NixOS-WSL via https://github.com/nix-community/NixOS-WSL
 #             (must be run inside an existing WSL 2 shell)
@@ -13,6 +13,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/john-craig/alice-module/main/install.sh | bash
 #   # — or —
 #   bash install.sh
+#   bash install.sh --uninstall   # remove alice and Nix from the system
 #
 # The script is idempotent: re-running it after a successful install is safe.
 
@@ -40,7 +41,7 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 if [ -f "$REPO_DIR/flake.nix" ]; then
   FLAKE_REF="$REPO_DIR"
 else
-  FLAKE_REF="github:john-craig/alice-module"
+  FLAKE_REF="github:zpdsc/alice-module"
 fi
 
 # ---------------------------------------------------------------------------
@@ -74,42 +75,67 @@ nix_is_installed() {
 }
 
 # ---------------------------------------------------------------------------
-# Linux — multi-user Nix installation
+# Detect whether an existing Nix installation is multi-user (daemon) mode
+# ---------------------------------------------------------------------------
+nix_is_multiuser() {
+  # Linux: nixbld group exists and nix-daemon unit is present
+  if getent group nixbld >/dev/null 2>&1 && \
+     { systemctl list-unit-files nix-daemon.service >/dev/null 2>&1 || \
+       [ -f /etc/systemd/system/nix-daemon.service ]; }; then
+    return 0
+  fi
+  # macOS: daemon LaunchDaemon plist is present
+  if [ -f /Library/LaunchDaemons/org.nixos.nix-daemon.plist ]; then
+    return 0
+  fi
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# Linux — single-user Nix installation (multi-user if already present)
 # ---------------------------------------------------------------------------
 install_nix_linux() {
+  # Source single-user profile so nix_is_installed() works in non-login shells
+  # shellcheck disable=SC1091
+  if [ -f "$HOME/.nix-profile/etc/profile.d/nix.sh" ]; then
+    . "$HOME/.nix-profile/etc/profile.d/nix.sh"
+  elif [ -f /etc/profile.d/nix.sh ]; then
+    . /etc/profile.d/nix.sh
+  fi
+
   if nix_is_installed; then
     info "Nix is already installed ($(nix --version)). Skipping."
     return
   fi
-
-  info "Installing Nix (multi-user) on Linux …"
 
   # Require curl
   if ! command -v curl >/dev/null 2>&1; then
     die "curl is required but not found. Install it with your package manager, e.g.:\n  sudo apt-get install -y curl"
   fi
 
-  # The official Nix installer — multi-user mode requires sudo
-  if [ "$(id -u)" -ne 0 ] && ! command -v sudo >/dev/null 2>&1; then
-    die "sudo is required for multi-user Nix installation but was not found."
-  fi
-
-  curl -fsSL https://nixos.org/nix/install | sh -s -- --daemon --extra-conf "experimental-features = nix-command flakes"
-
-  # Source the daemon profile so `nix` is on PATH for the rest of this script
-  # shellcheck disable=SC1091
-  if [ -f /etc/profile.d/nix.sh ]; then
+  if nix_is_multiuser; then
+    info "Existing multi-user Nix installation detected. Installing Nix (multi-user) on Linux …"
+    if [ "$(id -u)" -ne 0 ] && ! command -v sudo >/dev/null 2>&1; then
+      die "sudo is required for multi-user Nix installation but was not found."
+    fi
+    curl --proto '=https' --tlsv1.2 -L https://nixos.org/nix/install | sh -s -- --daemon
     # shellcheck disable=SC1091
-    . /etc/profile.d/nix.sh
-  elif [ -f "$HOME/.nix-profile/etc/profile.d/nix.sh" ]; then
+    if [ -f /etc/profile.d/nix.sh ]; then
+      . /etc/profile.d/nix.sh
+    fi
+  else
+    info "Installing Nix (single-user) on Linux …"
+    curl --proto '=https' --tlsv1.2 -L https://nixos.org/nix/install | sh -s -- --no-daemon
     # shellcheck disable=SC1091
-    . "$HOME/.nix-profile/etc/profile.d/nix.sh"
+    if [ -f "$HOME/.nix-profile/etc/profile.d/nix.sh" ]; then
+      . "$HOME/.nix-profile/etc/profile.d/nix.sh"
+    fi
   fi
 
   if ! nix_is_installed; then
     die "Nix installation completed but 'nix' is still not on PATH.\n\
 Please open a new shell and re-run this script, or source the Nix profile manually:\n\
-  source /etc/profile.d/nix.sh"
+  source ~/.nix-profile/etc/profile.d/nix.sh"
   fi
 
   success "Nix installed successfully ($(nix --version))."
@@ -166,25 +192,30 @@ INSTRUCTIONS
 }
 
 # ---------------------------------------------------------------------------
-# macOS — step 1: install Nix itself
+# macOS — multi-user Nix installation
 # ---------------------------------------------------------------------------
 install_nix_macos() {
+  # Source the daemon profile so nix_is_installed() works in non-interactive
+  # shells (e.g. curl | bash).
+  # shellcheck disable=SC1091
+  if [ -f '/nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh' ]; then
+    . '/nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh'
+  fi
+
   if nix_is_installed; then
     info "Nix is already installed ($(nix --version)). Skipping Nix install."
     return
   fi
 
-  info "Installing Nix on macOS …"
-
   if ! command -v curl >/dev/null 2>&1; then
     die "curl is required but not found."
   fi
 
-  curl -fsSL https://nixos.org/nix/install | sh -s -- --daemon --extra-conf "experimental-features = nix-command flakes"
+  info "Installing Nix (multi-user) on macOS …"
+  curl --proto '=https' --tlsv1.2 -L https://nixos.org/nix/install | sh
 
   # shellcheck disable=SC1091
   if [ -f '/nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh' ]; then
-    # shellcheck disable=SC1091
     . '/nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh'
   fi
 
@@ -201,10 +232,21 @@ Please open a new shell and re-run this script."
 # These are required for `nix run`, `nix profile`, and `nix build`.
 # ---------------------------------------------------------------------------
 ensure_flakes_enabled() {
-  # Quick check — if `nix flake` already works we are done
-  if nix flake --help >/dev/null 2>&1; then
-    return
-  fi
+  # Check whether both features are already present in the effective config.
+  # We deliberately avoid `nix flake --help` here because that subcommand
+  # itself requires nix-command to be enabled and would error out on a fresh
+  # install before we have had a chance to write the config.
+  local _nix_conf_check
+  for _nix_conf_check in \
+      "/etc/nix/nix.conf" \
+      "$HOME/.config/nix/nix.conf"; do
+    if [ -f "$_nix_conf_check" ] \
+       && grep -q "nix-command" "$_nix_conf_check" \
+       && grep -q "flakes"      "$_nix_conf_check"; then
+      info "Experimental features already configured in $_nix_conf_check."
+      return
+    fi
+  done
 
   info "Enabling Nix experimental features: nix-command flakes …"
 
@@ -263,10 +305,11 @@ install_alice() {
   info "Installing alice into the user Nix profile …"
   info "Flake reference: ${FLAKE_REF}#alice"
 
-  # `nix profile install` is idempotent for the same flake output:
+  # `nix profile add` is idempotent for the same flake output:
   # re-running it when the package is already present upgrades to the latest
   # version rather than duplicating the entry.
-  nix profile install "${FLAKE_REF}#alice"
+  # (`nix profile install` is a deprecated alias for `nix profile add`)
+  nix profile add "${FLAKE_REF}#alice"
 
   success "alice installed."
 }
@@ -298,14 +341,228 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# Uninstall alice from the user's Nix profile
+# ---------------------------------------------------------------------------
+uninstall_alice() {
+  # Source the Nix profile so `nix` is on PATH (macOS non-interactive shells)
+  # shellcheck disable=SC1091
+  if [ -f '/nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh' ]; then
+    . '/nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh'
+  elif [ -f '/etc/profile.d/nix.sh' ]; then
+    . '/etc/profile.d/nix.sh'
+  elif [ -f "$HOME/.nix-profile/etc/profile.d/nix.sh" ]; then
+    . "$HOME/.nix-profile/etc/profile.d/nix.sh"
+  fi
+
+  if ! command -v nix >/dev/null 2>&1; then
+    info "Nix is not on PATH — skipping alice profile removal."
+    return
+  fi
+
+  info "Removing alice from the Nix profile …"
+  # `nix profile list` emits label:value blocks; the Name: field is the
+  # identifier used by `nix profile remove`.
+  local alice_name
+  alice_name=$(nix --extra-experimental-features 'nix-command' profile list 2>/dev/null \
+    | awk '/^Name:/ { print $2 }' \
+    | { grep '^alice' || true; } \
+    | head -1)
+  if [ -n "$alice_name" ]; then
+    nix --extra-experimental-features 'nix-command' profile remove "$alice_name"
+    success "alice removed from Nix profile."
+  else
+    info "alice was not found in the Nix profile — nothing to remove."
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Uninstall Nix — Linux (multi-user / systemd)
+# Ref: https://nix.dev/manual/nix/2.34/installation/uninstall.html#linux
+# ---------------------------------------------------------------------------
+uninstall_nix_linux() {
+  if ! [ -d /nix ]; then
+    info "Nix does not appear to be installed (/nix not found). Skipping."
+    return
+  fi
+
+  info "Uninstalling Nix on Linux …"
+
+  # 1. Stop and disable the daemon
+  if command -v systemctl >/dev/null 2>&1; then
+    sudo systemctl stop    nix-daemon.service          2>/dev/null || true
+    sudo systemctl disable nix-daemon.socket nix-daemon.service 2>/dev/null || true
+    sudo systemctl daemon-reload                        2>/dev/null || true
+  fi
+
+  # 2. Remove Nix files
+  sudo rm -rf \
+    /etc/nix \
+    /etc/profile.d/nix.sh \
+    /etc/tmpfiles.d/nix-daemon.conf \
+    /nix \
+    "$HOME/.local/share/nix" \
+    "$HOME/.local/state/nix" \
+    "$HOME/.cache/nix" \
+    "$HOME/.nix-defexpr" \
+    "$HOME/.nix-profile" \
+    "$HOME/.nix-channels" \
+    ~root/.nix-channels \
+    ~root/.nix-defexpr \
+    ~root/.nix-profile \
+    ~root/.cache/nix
+
+  # 3. Remove build users and group
+  for i in $(seq 1 32); do
+    sudo userdel "nixbld$i" 2>/dev/null || true
+  done
+  sudo groupdel nixbld 2>/dev/null || true
+
+  # 4. Remove Nix stanzas from system-wide shell init files
+  for f in /etc/bash.bashrc /etc/bashrc /etc/profile /etc/zsh/zshrc /etc/zshrc; do
+    if [ -f "$f" ] && grep -q 'nix-daemon' "$f" 2>/dev/null; then
+      warn "You may want to remove the Nix stanza from $f manually."
+    fi
+  done
+
+  success "Nix uninstalled from Linux."
+}
+
+# ---------------------------------------------------------------------------
+# Uninstall Nix — macOS (multi-user)
+# Ref: https://nix.dev/manual/nix/2.34/installation/uninstall.html#macos
+# ---------------------------------------------------------------------------
+uninstall_nix_macos() {
+  if ! [ -d /nix ] && ! [ -f /Library/LaunchDaemons/org.nixos.nix-daemon.plist ]; then
+    info "Nix does not appear to be installed. Skipping."
+    return
+  fi
+
+  info "Uninstalling Nix on macOS …"
+
+  # 1. Restore shell init file backups (if the backups still exist)
+  for shell_file in /etc/zshrc /etc/bashrc /etc/bash.bashrc; do
+    if [ -f "${shell_file}.backup-before-nix" ]; then
+      sudo mv "${shell_file}.backup-before-nix" "${shell_file}"
+      info "Restored ${shell_file} from backup."
+    elif [ -f "$shell_file" ] && grep -q 'nix-daemon' "$shell_file" 2>/dev/null; then
+      warn "No backup found for ${shell_file}. Removing the Nix stanza manually …"
+      sudo sed -i '' '/# Nix$/,/# End Nix$/d' "$shell_file"
+    fi
+  done
+
+  # 2. Stop and remove the Nix daemon launch daemons
+  for plist in \
+      /Library/LaunchDaemons/org.nixos.nix-daemon.plist \
+      /Library/LaunchDaemons/org.nixos.darwin-store.plist; do
+    if [ -f "$plist" ]; then
+      sudo launchctl unload "$plist" 2>/dev/null || true
+      sudo rm -f "$plist"
+    fi
+  done
+
+  # 3. Remove the nixbld group and _nixbldN users
+  sudo dscl . -delete /Groups/nixbld 2>/dev/null || true
+  for u in $(sudo dscl . -list /Users 2>/dev/null | grep _nixbld); do
+    sudo dscl . -delete "/Users/$u" 2>/dev/null || true
+  done
+
+  # 4. Remove the fstab entry for the Nix Store volume
+  if sudo grep -q '[Nn]ix' /etc/fstab 2>/dev/null; then
+    warn "There is a Nix entry in /etc/fstab."
+    warn "Run 'sudo vifs' and delete the line that mounts the Nix Store volume on /nix."
+    warn "  (move the cursor to that line with arrow keys, press 'dd', then ':wq')"
+  fi
+
+  # 5. Remove /etc/synthetic.conf entry
+  if [ -f /etc/synthetic.conf ]; then
+    if [ "$(cat /etc/synthetic.conf)" = "nix" ]; then
+      sudo rm /etc/synthetic.conf
+    else
+      sudo sed -i '' '/^nix$/d' /etc/synthetic.conf
+    fi
+  fi
+
+  # 6. Remove Nix files (everything except the store volume itself)
+  sudo rm -rf \
+    /etc/nix \
+    /var/root/.nix-profile \
+    /var/root/.nix-defexpr \
+    /var/root/.nix-channels \
+    "$HOME/.nix-profile" \
+    "$HOME/.nix-defexpr" \
+    "$HOME/.nix-channels" \
+    "$HOME/.local/share/nix" \
+    "$HOME/.local/state/nix" \
+    "$HOME/.cache/nix"
+
+  # 7. Delete the APFS Nix Store volume
+  if [ -d /nix ]; then
+    info "Removing the Nix Store APFS volume …"
+    sudo diskutil apfs deleteVolume /nix 2>/dev/null || {
+      warn "Could not delete the Nix Store volume automatically."
+      warn "Look for a 'Nix Store' volume in 'diskutil list' and run:"
+      warn "  sudo diskutil apfs deleteVolume diskXsY"
+    }
+  fi
+
+  success "Nix uninstalled from macOS."
+  info "An empty /nix directory may remain — it will disappear after a reboot (this is expected)."
+}
+
+# ---------------------------------------------------------------------------
+# Confirmation prompt for uninstall
+# ---------------------------------------------------------------------------
+confirm_uninstall() {
+  printf "${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}\n"
+  printf "${BOLD}${RED}  WARNING: This will uninstall alice and Nix from your system.${RESET}\n"
+  printf "${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}\n"
+  printf "\n"
+  printf "This will:\n"
+  printf "  • Remove alice from your Nix profile\n"
+  printf "  • Stop and disable the Nix daemon\n"
+  printf "  • Delete /nix and all cached Nix data\n"
+  printf "  • Remove Nix build users and configuration files\n"
+  printf "\n"
+  printf "Are you sure you want to continue? [y/N] "
+
+  local answer
+  read -r answer </dev/tty
+  case "$answer" in
+    [yY]|[yY][eE][sS]) ;;
+    *) die "Uninstall cancelled." ;;
+  esac
+  printf "\n"
+}
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 main() {
-  confirm_approval
+  # Parse flags
+  local do_uninstall=0
+  for arg in "$@"; do
+    case "$arg" in
+      --uninstall) do_uninstall=1 ;;
+      *) die "Unknown argument: $arg\nUsage: $0 [--uninstall]" ;;
+    esac
+  done
 
   local os
   os="$(detect_os)"
   info "Detected platform: ${os}"
+
+  if [ "$do_uninstall" -eq 1 ]; then
+    confirm_uninstall
+    uninstall_alice
+    case "$os" in
+      linux|wsl) uninstall_nix_linux  ;;
+      macos)     uninstall_nix_macos  ;;
+    esac
+    success "Uninstall complete."
+    return
+  fi
+
+  confirm_approval
 
   case "$os" in
     linux)
