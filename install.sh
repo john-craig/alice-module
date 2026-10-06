@@ -4,7 +4,7 @@
 # Supported platforms
 # -------------------
 #   Linux   — multi-user Nix installation via https://nixos.org/download/
-#   macOS   — nix-darwin via https://github.com/nix-darwin/nix-darwin
+#   macOS   — multi-user Nix installation via https://nixos.org/download/
 #   Windows — NixOS-WSL via https://github.com/nix-community/NixOS-WSL
 #             (must be run inside an existing WSL 2 shell)
 #
@@ -197,29 +197,6 @@ Please open a new shell and re-run this script."
 }
 
 # ---------------------------------------------------------------------------
-# macOS — step 2: install nix-darwin (requires nix-command flake enabled)
-# ---------------------------------------------------------------------------
-install_nix_darwin() {
-  if command -v darwin-rebuild >/dev/null 2>&1; then
-    info "nix-darwin is already installed. Skipping."
-    return
-  fi
-
-  info "Installing nix-darwin …"
-
-  nix registry add darwin github:nix-darwin/nix-darwin 2>/dev/null || true
-
-  nix run nix-darwin -- installer
-
-  if ! command -v darwin-rebuild >/dev/null 2>&1; then
-    warn "nix-darwin was installed but 'darwin-rebuild' is not yet on PATH."
-    warn "Open a new shell and continue, or source your shell profile."
-  else
-    success "nix-darwin installed successfully."
-  fi
-}
-
-# ---------------------------------------------------------------------------
 # Enable the 'nix-command' and 'flakes' experimental features if needed.
 # These are required for `nix run`, `nix profile`, and `nix build`.
 # ---------------------------------------------------------------------------
@@ -343,11 +320,6 @@ main() {
   esac
 
   ensure_flakes_enabled
-
-  if [ "$os" = "macos" ]; then
-    install_nix_darwin
-  fi
-
   install_alice
   print_next_steps
 }
