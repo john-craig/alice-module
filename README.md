@@ -23,7 +23,7 @@ alice init
 Or, if running directly from this flake without installing:
 
 ```bash
-nix run github:your-org/alice-module#alice -- init
+nix run git+ssh://git@github.ibm.com/alice-workspaces/alice-module.git#alice -- init
 ```
 
 **Step 2** — edit `.alice/workspace.nix` to declare your workspace, then
@@ -78,7 +78,7 @@ For reproducible, version-pinned workspaces declared inside your own flake.
 {
   inputs = {
     nixpkgs.url       = "github:NixOS/nixpkgs/nixos-unstable";
-    alice-module.url  = "github:your-org/alice-module";
+    alice-module.url  = "git+ssh://git@github.ibm.com/alice-workspaces/alice-module.git";
     alice-module.inputs.nixpkgs.follows = "nixpkgs";
   };
 

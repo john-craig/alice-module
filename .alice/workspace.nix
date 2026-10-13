@@ -2,16 +2,16 @@
 #
 # This file shows two ways to configure a workspace:
 #
-# ── Option A: pull a shared workspace from alice-workspaces (recommended) ────
+# ── Option A: pull a shared workspace from nixpkgs-alice (recommended) ────────
 #
-#   Use this when a named workspace already exists in alice-workspaces that
+#   Use this when a named workspace already exists in nixpkgs-alice that
 #   matches your project's needs.  The workspace definition is fetched from
 #   the shared repo at a pinned revision so it is reproducible.
 #
 # ── Option B: define your own workspace inline ────────────────────────────────
 #
 #   Use this for project-specific configuration that does not belong in the
-#   shared alice-workspaces repo.
+#   shared nixpkgs-alice repo.
 #
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -19,23 +19,23 @@
 
 let
   # ---------------------------------------------------------------------------
-  # Pin the alice-workspaces repository at a specific revision.
+  # Pin the nixpkgs-alice repository at a specific revision.
   # Update `rev` whenever you want to pick up new shared workspace definitions.
   # ---------------------------------------------------------------------------
-  alice-workspaces = builtins.fetchGit {
-    url = "ssh://git@github.com/your-org/alice-workspaces.git";
+  nixpkgs-alice = builtins.fetchGit {
+    url = "ssh://git@github.ibm.com/alice-workspaces/nixpkgs-alice.git";
     ref = "main";
   };
 
 in
 
 # ---------------------------------------------------------------------------
-# Option A — use the shared "blank" workspace from alice-workspaces
+# Option A — use the shared "blank" workspace from nixpkgs-alice
 #
-# Switch "blank" to any other workspace name defined in your alice-workspaces
+# Switch "blank" to any other workspace name defined in your nixpkgs-alice
 # repo to get that workspace's full set of skills, rules, and MCP servers.
 # ---------------------------------------------------------------------------
-(import "${alice-workspaces}/workspaces/blank/default.nix")
+(import "${nixpkgs-alice}/workspaces/blank/default.nix")
   { inherit pkgs utils; workspaces = {}; }
 
 # ---------------------------------------------------------------------------

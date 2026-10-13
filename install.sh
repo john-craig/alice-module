@@ -10,10 +10,9 @@
 #
 # Usage
 # -----
-#   curl -fsSL https://raw.githubusercontent.com/john-craig/alice-module/main/install.sh | bash
-#   # — or —
-#   bash install.sh
-#   bash install.sh --uninstall   # remove alice and Nix from the system
+#   git clone git@github.ibm.com:alice-workspaces/alice-module.git
+#   bash alice-module/install.sh
+#   bash alice-module/install.sh --uninstall   # remove alice and Nix from the system
 #
 # The script is idempotent: re-running it after a successful install is safe.
 
@@ -37,11 +36,11 @@ die()     { printf "${BOLD}${RED}[alice-install] ERROR:${RESET} %s\n" "$*" >&2; 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 
 # The flake reference used for `nix run` / `nix profile install`.
-# When running from a local clone we use the repo dir; otherwise the public URL.
+# When running from a local clone we use the repo dir; otherwise the upstream URL.
 if [ -f "$REPO_DIR/flake.nix" ]; then
   FLAKE_REF="$REPO_DIR"
 else
-  FLAKE_REF="github:zpdsc/alice-module"
+  FLAKE_REF="git+ssh://git@github.ibm.com/alice-workspaces/alice-module.git"
 fi
 
 # ---------------------------------------------------------------------------
