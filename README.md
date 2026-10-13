@@ -118,6 +118,7 @@ packages/
   hello/                         Sample package (hello-world shell script)
 examples/
   sample-workspace/default.nix   Full example workspace (all fields demonstrated)
+  sample-workspace/skills/       Example skill directory (SKILL.md layout)
   workspace.nix                  Extended workspace (shows override/extend pattern)
 ```
 
@@ -168,8 +169,10 @@ mkWs = inputs.alice-module.lib.mkWorkspaceIn pkgs self;
 ### `packages.<system>.workspace-sample-workspace`
 
 A built-in example workspace that demonstrates every supported option —
-`workspace.file`, `workspace.bob.rules`, `workspace.bob.skills`,
-`workspace.bob.mcpServers`, and `workspace.packages`.
+`workspace.file`, the `workspace.bob.*` / `workspace.claude.*` /
+`workspace.opencode.*` / `workspace.codex.*` / `workspace.piagent.*` /
+`workspace.hermes.*` rule, skill, and MCP server options, and
+`workspace.packages`.
 
 ```bash
 nix run .#workspace-sample-workspace -- /path/to/target-dir
@@ -223,6 +226,15 @@ A workspace module is a Nix function with the signature
       alwaysAllow = [ "search" "fetchWebContent" ];
     };
 
+    # The same three options exist for other agent harnesses; each provisions
+    # that harness's native files.  Example — Claude Code:
+    workspace.claude.rules."my-rules.md" = "…";              # .claude/rules/
+    workspace.claude.skills."MySkill".source = utils.root "skills/MySkill";  # .claude/skills/
+    workspace.claude.mcpServers.open-websearch = {           # .mcp.json
+      command = "npx";
+      args    = [ "-y" "open-websearch@latest" ];
+    };
+
     # Binaries symlinked into .local/bin/
     workspace.packages = [ pkgs.ripgrep pkgs.jq ];
   };
@@ -270,24 +282,39 @@ let
   base = upstream.workspaces."sample-workspace";
 in
 {
+  # `base // { … }` preserves every top-level key of the base (such as
+  # `extraModules`), while the nested merge below preserves every
+  # `workspace.*` option you do not explicitly override.
   workspaces."my-workspace" = base // {
+    # NOTE: `//` is a shallow merge.  Merge at the `workspace` level
+    # (rather than writing `base // { workspace.file = …; }`, which would
+    # replace the whole `workspace` attrset and silently drop every
+    # unmentioned option — claude, opencode, codex, piagent, hermes, …)
+    # to keep every sibling option you do not mention.
+    workspace = base.workspace // {
 
-    # Override individual files; all other upstream files are preserved.
-    workspace.file = base.workspace.file // {
-      "README.md" = {
-        dontIgnore = true;
-        text = "# my-workspace\n";
+      # Override individual files; all other upstream files are preserved.
+      file = base.workspace.file // {
+        "README.md" = {
+          dontIgnore = true;
+          text = "# my-workspace\n";
+        };
+        "my-extra-file.md" = "Extra content.\n";
       };
-      "my-extra-file.md" = "Extra content.\n";
-    };
 
-    # Add extra rules on top of the upstream set.
-    workspace.bob.rules = base.workspace.bob.rules // {
-      "my-rules.md" = { source = utils.root "rules/my-rules.md"; };
-    };
+      # Add extra rules on top of the upstream set.
+      bob.rules = base.workspace.bob.rules // {
+        "my-rules.md" = { source = utils.root "rules/my-rules.md"; };
+      };
 
-    # Add packages without dropping the upstream ones.
-    workspace.packages = base.workspace.packages ++ [ pkgs.fd ];
+      # Extend any other harness namespace the same way.
+      claude.rules = base.workspace.claude.rules // {
+        "my-claude-rules.md" = "# my Claude rules\n";
+      };
+
+      # Add packages without dropping the upstream ones.
+      packages = base.workspace.packages ++ [ pkgs.fd ];
+    };
   };
 }
 ```
@@ -349,7 +376,97 @@ Entries merged into `.bob/mcp.json`.
 | `command` | `str` or `null` | `null` | Executable for stdio servers. |
 | `args` | `listOf str` | `[]` | Arguments for the server executable. |
 | `env` | `attrsOf str` | `{}` | Environment variables for the server process. |
-| `alwaysAllow` | `listOf str` | `[]` | Tools auto-approved without user confirmation. |
+| `alwaysAllow` | `listOf str` | `[]` | Tools auto-approved without user confirmation. **Bob only** — setting it under any other harness namespace fails evaluation. |
+
+### Agent harness option namespaces
+
+Every agent harness exposes the same three options with the same entry shapes
+as `workspace.bob.*`: `workspace.<harness>.rules` and
+`workspace.<harness>.skills` are `attrsOf fileEntry`, and
+`workspace.<harness>.mcpServers` is an `attrsOf` server submodule. Setting
+them provisions each harness's native files in the target directory:
+
+| Harness | `rules` | `skills` | `mcpServers` |
+|---|---|---|---|
+| `bob` | `.bob/rules/` | `.bob/skills/` | `.bob/mcp.json` |
+| `claude` | `.claude/rules/` | `.claude/skills/` | `.mcp.json` (project root) |
+| `opencode` | `.opencode/rule/` | `.opencode/skills/` | `opencode.json` (project root) |
+| `codex` | concatenated into `AGENTS.md` | `.codex/skills/` | `.codex/config.toml` |
+| `piagent` | concatenated into `AGENTS.md` | `.pi/skills/` | `.pi/mcp.json` |
+| `hermes` | concatenated into `.hermes.md` | `.hermes/skills/` | `.hermes/mcp-servers.yaml` |
+
+All options default to `{}`; a harness's MCP config file is only written when
+its `mcpServers` option is non-empty.
+
+#### Rules
+
+- **Directory harnesses** (`bob`, `claude`, `opencode`): each entry maps to a
+  file under the harness's rules directory — the attribute name is the
+  relative path beneath it, exactly like `workspace.bob.rules`.
+- **Single-file harnesses** (`codex`, `piagent`, `hermes`): these harnesses
+  read one instructions file (Codex and Pi both read the root `AGENTS.md`;
+  Hermes reads the root `.hermes.md`). Entries are *fragments* concatenated
+  into that file in a deterministic order — fragments from each harness in
+  sorted namespace order (codex before piagent), sorted by attribute name
+  within each namespace — with every fragment preceded by an
+  `<!-- alice-workspace: … -->` marker line naming its source option.
+
+#### Skills
+
+Skills follow the Agent Skills convention: each skill is a directory
+containing `SKILL.md`. Use a directory `source` with the skill name as the
+attribute key:
+
+```nix
+workspace.claude.skills."my-skill".source = utils.root "skills/my-skill";
+# → .claude/skills/my-skill/SKILL.md
+```
+
+#### MCP servers
+
+Each harness's servers are rendered into its native config format. Entries
+with `url` set are rendered in the harness's HTTP form; entries with
+`command` set in its stdio form (setting both, or neither, fails evaluation):
+
+| Harness | File | stdio entry | HTTP entry |
+|---|---|---|---|
+| `claude` | `.mcp.json` | `command`, `args`, `env` | `type = "http"`, `url`, `headers` |
+| `opencode` | `opencode.json` | `type = "local"`, `command` as an argv array, `environment` | `type = "remote"`, `url`, `headers` |
+| `codex` | `.codex/config.toml` | `[mcp_servers.<name>]` TOML table | **not supported** — evaluation error |
+| `piagent` | `.pi/mcp.json` | `command`, `args`, `env` | `url`, `headers` |
+| `hermes` | `.hermes/mcp-servers.yaml` | `mcp_servers` YAML mapping | `url`, `headers` |
+
+Notes:
+
+- `alwaysAllow` is only supported by `workspace.bob.mcpServers`; setting it
+  under any other harness fails evaluation.
+- Codex's TOML configuration supports stdio servers only — a `url`-based
+  entry under `workspace.codex.mcpServers` fails evaluation.
+- **Hermes has no project-level MCP configuration.** Hermes reads MCP
+  servers only from the user-level `~/.hermes/config.yaml`, so
+  `workspace.hermes.mcpServers` writes `.hermes/mcp-servers.yaml` — a
+  YAML fragment with a header comment — that you must merge into your
+  `~/.hermes/config.yaml` under `mcp_servers`.
+
+#### Shared behaviors
+
+- **Auto-`.gitignore`**: like every file the module writes, harness files are
+  appended to the workspace `.gitignore` unless the entry sets
+  `dontIgnore = true`. For concatenated files (`AGENTS.md`, `.hermes.md`),
+  the file is ignored only when **every** contributing fragment has
+  `dontIgnore = false` — set `dontIgnore = true` on any fragment to keep the
+  generated file trackable in git (usually what you want for `AGENTS.md`).
+- **Shared targets**: Codex and Pi share the root `AGENTS.md`; fragments
+  from both namespaces concatenate into one file that each agent reads in
+  full.
+- **Duplicate targets**: if two options resolve to the same target path
+  (e.g. `workspace.file."AGENTS.md"` alongside non-empty
+  `workspace.codex.rules`), evaluation fails with an error naming both
+  option paths.
+- **Non-native mode**: all harness options obey `workspace.native = false` —
+  `source`-based rule/skill entries and Nix-store-path or undeclared
+  host-binary MCP commands are rejected at evaluation time, exactly as for
+  `workspace.bob.*`.
 
 ### `workspace.packages`
 
@@ -479,7 +596,7 @@ The Nix module enforces these constraints at evaluation time:
 | Constraint | Error if violated |
 |---|---|
 | `workspace.packages` must be `[]` | Packages require Nix store paths |
-| `workspace.file`, `workspace.bob.rules`, `workspace.bob.skills` entries must use `text`, not `source` | `source` copies from the Nix store |
+| `workspace.file` and every harness `rules`/`skills` entry must use `text`, not `source` | `source` copies from the Nix store |
 | MCP server `command` must not start with `/nix/store/` | Store-path executables are unavailable |
 | MCP server `command` (non-store path) must appear in `workspace.assertHostBinaries` | Undeclared host binary dependency |
 

@@ -1,0 +1,168 @@
+# Multi-Harness Options Specification
+
+## Purpose
+
+Defines the per-harness workspace option namespaces (`workspace.claude.*`, `workspace.opencode.*`, `workspace.codex.*`, `workspace.piagent.*`, `workspace.hermes.*`) that provision rules, skills, and MCP server configuration for multiple agent harnesses from a single workspace definition, including each harness's native file layout, configuration rendering rules, and validation behavior.
+
+## Requirements
+
+### Requirement: per-harness option namespaces
+The workspace module SHALL expose, for each of the harnesses `claude`, `opencode`, `codex`, `piagent`, and `hermes`, the options `workspace.<harness>.rules`, `workspace.<harness>.skills`, and `workspace.<harness>.mcpServers`. `rules` and `skills` SHALL be of type `attrsOf` file entry (the same submodule and string-coercion behavior as `workspace.bob.rules` / `workspace.bob.skills`); `mcpServers` SHALL be of type `attrsOf` MCP server submodule (the same submodule as `workspace.bob.mcpServers`). All six harness namespaces (including `bob`) SHALL accept the same entry shapes.
+
+#### Scenario: options default to empty
+- **WHEN** a workspace module sets none of the harness options
+- **THEN** evaluation SHALL succeed with every `workspace.<harness>.rules`, `.skills`, and `.mcpServers` defaulting to `{}`
+
+#### Scenario: entries are accepted with the same shapes as bob
+- **WHEN** a workspace sets `workspace.claude.rules."r.md" = "# R\n"` and `workspace.hermes.mcpServers."s" = { command = "npx"; args = [ "-y" "x" ]; }`
+- **THEN** evaluation SHALL succeed, accepting the plain-string file entry coercion and the MCP server submodule exactly as `workspace.bob.*` does
+
+### Requirement: directory-mode rules provisioning
+For harnesses whose rules convention is a directory (`claude` → `.claude/rules/`, `opencode` → `.opencode/rule/`), each rules entry SHALL be provisioned at `<rulesDir>/<attribute name>` in the target directory, with `text` entries written as files and `source` entries (file or directory) copied, identical in behavior to `workspace.bob.rules` under `.bob/rules/`.
+
+#### Scenario: claude rule file provisioned
+- **WHEN** a workspace sets `workspace.claude.rules."coding.md" = "# Coding rules\n"` and is provisioned
+- **THEN** the target directory SHALL contain `.claude/rules/coding.md` with that content
+
+#### Scenario: opencode rule with nested path provisioned
+- **WHEN** a workspace sets `workspace.opencode.rules."team/notes.md" = { text = "…"; }` and is provisioned
+- **THEN** the target directory SHALL contain `.opencode/rule/team/notes.md`
+
+#### Scenario: rules participate in the workspace .gitignore
+- **WHEN** a harness rules entry is provisioned and does not set `dontIgnore = true`
+- **THEN** the provisioned path SHALL be appended to the target directory's `.gitignore`, and SHALL NOT be when `dontIgnore = true`
+
+### Requirement: skills provisioning
+For every harness, each `workspace.<harness>.skills` entry SHALL be provisioned at the harness's skills directory prefixed by the attribute name: `claude` → `.claude/skills/`, `opencode` → `.opencode/skills/`, `codex` → `.codex/skills/`, `piagent` → `.pi/skills/`, `hermes` → `.hermes/skills/`. Directory `source` entries SHALL be copied recursively so that a skill directory containing `SKILL.md` provisions correctly.
+
+#### Scenario: skill directory copied for claude
+- **WHEN** a workspace sets `workspace.claude.skills."my-skill".source` to a directory containing `SKILL.md` and is provisioned
+- **THEN** the target directory SHALL contain `.claude/skills/my-skill/SKILL.md`
+
+#### Scenario: inline skill text written for piagent
+- **WHEN** a workspace sets `workspace.piagent.skills."helper.md" = "…"` and is provisioned
+- **THEN** the target directory SHALL contain `.pi/skills/helper.md` with that content
+
+### Requirement: concatenated single-file rules
+For harnesses whose instructions convention is a single file (`codex` and `piagent` → root `AGENTS.md`; `hermes` → root `.hermes.md`), rules entries SHALL be fragments concatenated into that one generated file:
+
+- Fragments from all harness namespaces targeting the same file SHALL be concatenated in sorted harness namespace order, then sorted attribute name order within each namespace.
+- Each fragment SHALL be preceded by a marker line of the form `<!-- alice-workspace: workspace.<harness>.rules."<key>" -->` and fragments SHALL be separated by a blank line.
+- A fragment's content SHALL come from its `text`, or from reading its `source` at evaluation time; a `source` that is not a file SHALL fail evaluation.
+- The generated file SHALL be appended to the workspace `.gitignore` only when every contributing fragment has `dontIgnore = false`; if any fragment sets `dontIgnore = true`, the file SHALL NOT be ignored.
+
+#### Scenario: codex fragments concatenate into AGENTS.md
+- **WHEN** a workspace sets `workspace.codex.rules."b.md" = "B"` and `workspace.codex.rules."a.md" = "A"` and is provisioned
+- **THEN** the root `AGENTS.md` SHALL contain the fragment for `"a.md"` before the fragment for `"b.md"`, each preceded by its `<!-- alice-workspace: … -->` marker
+
+#### Scenario: codex and piagent fragments share AGENTS.md deterministically
+- **WHEN** a workspace sets both `workspace.codex.rules` and `workspace.piagent.rules` entries and is provisioned
+- **THEN** the root `AGENTS.md` SHALL contain all codex fragments before all piagent fragments
+
+#### Scenario: hermes rules concatenate into .hermes.md
+- **WHEN** a workspace sets `workspace.hermes.rules."main.md" = "…"` and is provisioned
+- **THEN** the target directory SHALL contain a root `.hermes.md` holding that fragment with its marker
+
+#### Scenario: any fragment opts out of gitignore
+- **WHEN** `AGENTS.md` is generated from fragments and at least one fragment sets `dontIgnore = true`
+- **THEN** `AGENTS.md` SHALL NOT be appended to the workspace `.gitignore`
+
+### Requirement: MCP server configuration rendering
+Each harness's `mcpServers` SHALL be rendered into that harness's native MCP configuration file, written only when the option is non-empty. A server entry with `url` set SHALL be rendered in the harness's HTTP form; an entry with `command` set SHALL be rendered in its stdio form. The renderings SHALL be:
+
+| Harness | File | stdio entry | HTTP entry |
+|---|---|---|---|
+| claude | `.mcp.json` | JSON object with `command`, `args`, `env` | JSON object with `type = "http"`, `url`, `headers` |
+| opencode | `opencode.json` | JSON object with `type = "local"`, `command` as an argv array (`[ command ] ++ args`), `environment` | JSON object with `type = "remote"`, `url`, `headers` |
+| codex | `.codex/config.toml` | TOML table `[mcp_servers.<name>]` with `command`, `args`, `env` | not supported (see validation requirement) |
+| piagent | `.pi/mcp.json` | JSON object with `command`, `args`, `env` | JSON object with `url`, `headers` |
+| hermes | `.hermes/mcp-servers.yaml` | YAML mapping under `mcp_servers` with `command`, `args`, `env` | YAML mapping under `mcp_servers` with `url`, `headers` |
+
+All JSON files SHALL be documents keyed at `mcpServers`. Fields that are empty or null SHALL be omitted from the rendered entry. The rendering of `workspace.bob.mcpServers` into `.bob/mcp.json` SHALL remain unchanged.
+
+#### Scenario: claude stdio server rendered to .mcp.json
+- **WHEN** a workspace sets `workspace.claude.mcpServers."fs" = { command = "npx"; args = [ "-y" "server-fs" ]; }` and is provisioned
+- **THEN** the root `.mcp.json` SHALL contain an `mcpServers.fs` entry with `command = "npx"` and the given args
+
+#### Scenario: opencode stdio server rendered with command array
+- **WHEN** a workspace sets `workspace.opencode.mcpServers."fs" = { command = "npx"; args = [ "-y" "server-fs" ]; }` and is provisioned
+- **THEN** the root `opencode.json` SHALL contain an `mcpServers.fs` entry with `type = "local"` and `command = [ "npx" "-y" "server-fs" ]`
+
+#### Scenario: codex stdio server rendered as TOML table
+- **WHEN** a workspace sets `workspace.codex.mcpServers."fs" = { command = "npx"; args = [ "-y" "server-fs" ]; }` and is provisioned
+- **THEN** `.codex/config.toml` SHALL contain an `[mcp_servers.fs]` table with the command and args
+
+#### Scenario: piagent and hermes servers rendered
+- **WHEN** a workspace sets one stdio server each under `workspace.piagent.mcpServers` and `workspace.hermes.mcpServers` and is provisioned
+- **THEN** `.pi/mcp.json` SHALL contain the server under `mcpServers`, and `.hermes/mcp-servers.yaml` SHALL contain the server under `mcp_servers`
+
+#### Scenario: MCP config file omitted when option is empty
+- **WHEN** a workspace sets no `workspace.<harness>.mcpServers` entries for a harness
+- **THEN** that harness's MCP configuration file SHALL NOT be created by the harness options
+
+### Requirement: Hermes MCP fragment merge notice
+The `.hermes/mcp-servers.yaml` file generated from `workspace.hermes.mcpServers` SHALL begin with comment lines stating that Hermes does not discover project-level MCP configuration automatically and that the fragment must be merged into the user-level `~/.hermes/config.yaml` under `mcp_servers`.
+
+#### Scenario: fragment carries merge instructions
+- **WHEN** `workspace.hermes.mcpServers` is non-empty and provisioned
+- **THEN** `.hermes/mcp-servers.yaml` SHALL contain the merge notice comment and a valid `mcp_servers` mapping
+
+### Requirement: MCP entry validation
+For the `claude`, `opencode`, `codex`, `piagent`, and `hermes` namespaces, MCP server entries SHALL be validated at evaluation time:
+
+- An entry with both `url` and `command` set SHALL fail evaluation with an error naming the entry.
+- An entry with neither `url` nor `command` set SHALL fail evaluation with an error naming the entry.
+- An entry with a non-empty `alwaysAllow` SHALL fail evaluation with an error stating that `alwaysAllow` is only supported by `workspace.bob.mcpServers`.
+- An HTTP (`url`) entry under `workspace.codex.mcpServers` SHALL fail evaluation with an error stating that the Codex TOML configuration supports stdio servers only.
+
+#### Scenario: both url and command rejected
+- **WHEN** `workspace.claude.mcpServers."x"` sets both `url` and `command`
+- **THEN** Nix evaluation SHALL fail with an error naming `workspace.claude.mcpServers."x"`
+
+#### Scenario: alwaysAllow rejected outside bob
+- **WHEN** `workspace.opencode.mcpServers."x"` sets `alwaysAllow = [ "search" ]`
+- **THEN** Nix evaluation SHALL fail with an error identifying `alwaysAllow` as bob-only
+
+#### Scenario: HTTP server rejected for codex
+- **WHEN** `workspace.codex.mcpServers."x"` sets `url = "https://mcp.example.com/"`
+- **THEN** Nix evaluation SHALL fail with an error stating that Codex supports stdio MCP servers only
+
+### Requirement: duplicate provisioning target detection
+When two or more declared sources — `workspace.file` entries, any harness rules or skills entries, concatenated rule files, or generated MCP configuration files — resolve to the same target path, evaluation SHALL fail with an error naming the target path and the conflicting option paths.
+
+#### Scenario: workspace file collides with concatenated rules
+- **WHEN** a workspace sets both `workspace.file."AGENTS.md"` and a non-empty `workspace.codex.rules`
+- **THEN** Nix evaluation SHALL fail with an error naming `AGENTS.md` and both conflicting option paths
+
+#### Scenario: distinct targets do not conflict
+- **WHEN** a workspace sets harness options whose targets are all distinct (for example claude rules and codex rules alongside a codex skill)
+- **THEN** evaluation SHALL succeed
+
+### Requirement: bob namespace compatibility
+This change SHALL NOT alter the option names, types, defaults, or rendered output of `workspace.bob.rules`, `workspace.bob.skills`, or `workspace.bob.mcpServers`. A workspace that uses only `workspace.file`, `workspace.bob.*`, and `workspace.packages` SHALL provision an identical file tree to the pre-change engine.
+
+#### Scenario: bob-only workspace output is unchanged
+- **WHEN** the existing `sample-workspace` and `extended-workspace` examples are built and provisioned after this change
+- **THEN** their output trees SHALL match the pre-change output trees, and the existing `sample-workspace-output` and `extended-workspace-output` checks SHALL pass unmodified
+
+### Requirement: multi-harness validation checks
+`flake.nix` SHALL contain checks validating the harness option behavior: `multi-harness-provisions-files` (a workspace exercising all five new namespaces provisions every expected target with expected content, including AGENTS.md marker ordering and all MCP config formats), `codex-http-mcp-rejected`, `harness-always-allow-rejected`, and `duplicate-target-rejected` (each asserting that the corresponding invalid configuration fails evaluation).
+
+#### Scenario: provisioning check passes
+- **WHEN** `nix flake check` runs
+- **THEN** `multi-harness-provisions-files` SHALL pass, asserting files under `.claude/`, `.opencode/`, `.codex/`, `.pi/`, `.hermes/`, root `AGENTS.md`, root `.hermes.md`, `.mcp.json`, `opencode.json`, and the Hermes YAML fragment
+
+#### Scenario: rejection checks pass
+- **WHEN** `nix flake check` runs
+- **THEN** `codex-http-mcp-rejected`, `harness-always-allow-rejected`, and `duplicate-target-rejected` SHALL pass
+
+### Requirement: examples and starter template demonstrate harness options
+The `sample-workspace` example SHALL include at least one rules entry, one skills entry, and one MCP server entry across the new harness namespaces, and the `alice init` starter template SHALL document the new namespaces as commented-out examples.
+
+#### Scenario: sample workspace exercises harness options
+- **WHEN** the `sample-workspace` example is provisioned
+- **THEN** its output SHALL include files provisioned by at least one non-bob harness namespace
+
+#### Scenario: alice init template mentions harness namespaces
+- **WHEN** `alice init` is run
+- **THEN** the generated `.alice/workspace.nix` SHALL contain commented-out example lines referencing at least one non-bob harness option namespace

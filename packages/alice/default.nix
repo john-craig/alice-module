@@ -287,6 +287,42 @@ pkgs.writeShellApplication {
         # };
 
         # -----------------------------------------------------------------------
+        # Other agent harnesses
+        #
+        # Every harness namespace offers the same three options with the same
+        # entry shapes as workspace.bob.*; each provisions that harness's
+        # native files in the target directory:
+        #
+        #   workspace.claude.*   — .claude/rules/, .claude/skills/, .mcp.json
+        #   workspace.opencode.* — .opencode/rule/, .opencode/skills/,
+        #                          opencode.json
+        #   workspace.codex.*    — AGENTS.md (concatenated), .codex/skills/,
+        #                          .codex/config.toml (stdio servers only)
+        #   workspace.piagent.*  — AGENTS.md (concatenated), .pi/skills/,
+        #                          .pi/mcp.json
+        #   workspace.hermes.*   — .hermes.md (concatenated),
+        #                          .hermes/skills/, .hermes/mcp-servers.yaml
+        #                          (merge fragment for ~/.hermes/config.yaml)
+        #
+        # Example — Claude Code:
+        #
+        # workspace.claude.rules."my-rules.md" = '''
+        #   # My Claude rules
+        # ''';
+        #
+        # workspace.claude.skills."my-skill".source = ./skills/my-skill;
+        #
+        # workspace.claude.mcpServers."my-server" = {
+        #   command = "npx";
+        #   args    = [ "-y" "my-server@latest" ];
+        # };
+        #
+        # For HTTP servers under the new namespaces, set `url` (and optional
+        # `headers`) instead of `command`. Note: `alwaysAllow` is only
+        # supported by workspace.bob.mcpServers.
+        # -----------------------------------------------------------------------
+
+        # -----------------------------------------------------------------------
         # workspace.packages
         #
         # Nix packages whose binaries are symlinked into .local/bin/ in the

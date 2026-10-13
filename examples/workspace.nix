@@ -41,58 +41,86 @@ let
   #
   # The closure receives the raw config block (cfg) and returns a new one.
   # Every upstream key that is not mentioned here is preserved as-is.
+  #
+  # NOTE: `//` is a *shallow* merge — `cfg // { workspace.file = …; }` would
+  # replace the entire `workspace` attrset and silently drop every sibling
+  # option not mentioned on the right-hand side (claude, opencode, codex,
+  # piagent, hermes, …).  Merge at each level instead: start from
+  # `cfg.workspace // { … }` and re-merge each nested attrset you touch.
   # ---------------------------------------------------------------------------
-  extended = base.override (cfg: cfg // {
+  extended = base.override (cfg: {
+    workspace = cfg.workspace // {
 
-    # workspace.file — keep all upstream files, override README, add a new one.
-    workspace.file = cfg.workspace.file // {
-      # Override the upstream README with content specific to this workspace.
-      "README.md" = {
-        dontIgnore = true;
-        text = ''
-          # extended-workspace
+      # workspace.file — keep all upstream files, override README, add a new one.
+      file = cfg.workspace.file // {
+        # Override the upstream README with content specific to this workspace.
+        "README.md" = {
+          dontIgnore = true;
+          text = ''
+            # extended-workspace
 
-          This workspace extends sample-workspace with additional configuration.
+            This workspace extends sample-workspace with additional configuration.
+          '';
+        };
+
+        # Add a new file not present in the upstream workspace.
+        "extended-notes.md" = ''
+          # Extended workspace notes
+
+          This file is only present in the extended workspace.
         '';
       };
 
-      # Add a new file not present in the upstream workspace.
-      "extended-notes.md" = ''
-        # Extended workspace notes
+      # workspace.bob.rules — keep upstream rules, add an extra one.
+      bob = cfg.workspace.bob // {
+        rules = cfg.workspace.bob.rules // {
+          "extended-rules.md" = ''
+            # Extended rules
 
-        This file is only present in the extended workspace.
-      '';
-    };
+            - Follow all upstream rules.
+            - Additionally: document every public function.
+          '';
+        };
 
-    # workspace.bob.rules — keep upstream rules, add an extra one.
-    workspace.bob.rules = cfg.workspace.bob.rules // {
-      "extended-rules.md" = ''
-        # Extended rules
-
-        - Follow all upstream rules.
-        - Additionally: document every public function.
-      '';
-    };
-
-    # workspace.bob.mcpServers — keep upstream servers, override the HTTP one.
-    workspace.bob.mcpServers = cfg.workspace.bob.mcpServers // {
-      # Replace the upstream HTTP server entry with a different URL.
-      "sample-http-server" = {
-        type    = "http";
-        url     = "https://mcp.extended-example.com/";
-        headers = { Authorization = "Bearer \${env:EXTENDED_TOKEN}"; };
+        # workspace.bob.mcpServers — keep upstream servers, override the HTTP one.
+        mcpServers = cfg.workspace.bob.mcpServers // {
+          # Replace the upstream HTTP server entry with a different URL.
+          "sample-http-server" = {
+            type    = "http";
+            url     = "https://mcp.extended-example.com/";
+            headers = { Authorization = "Bearer \${env:EXTENDED_TOKEN}"; };
+          };
+        };
       };
+
+      # workspace.claude.rules — keep upstream claude rules, add an extra one.
+      claude = cfg.workspace.claude // {
+        rules = cfg.workspace.claude.rules // {
+          "extended-claude-rules.md" = ''
+            # Extended Claude Code rules
+
+            - Follow all upstream rules.
+            - Additionally: cite the file you changed in every commit message.
+          '';
+        };
+      };
+
+      # workspace.packages — append to the upstream list rather than replacing it.
+      packages = cfg.workspace.packages ++ [ pkgs.fd ];
+
     };
-
-    # workspace.packages — append to the upstream list rather than replacing it.
-    workspace.packages = cfg.workspace.packages ++ [ pkgs.fd ];
-
   });
 
 in
 # Expose the overridden config block under the new workspace name.
 # The engine that imports this file reads workspaces."extended-workspace" as
 # the raw config block and evaluates it with lib.evalModules.
+#
+# The upstream sample workspace sets workspace.gitTools.*, an option declared
+# by the git-tools extra module.  Re-attach that module here so the option
+# exists when the engine re-evaluates the re-exported config block.
 {
-  workspaces."extended-workspace" = extended.configBlock;
+  workspaces."extended-workspace" = extended.configBlock // {
+    extraModules = [ ./modules/git-tools.nix ];
+  };
 }

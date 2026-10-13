@@ -293,6 +293,94 @@
             }
           '';
 
+          # Inline workspace exercising every new harness namespace.  The
+          # piagent skill uses a writeTextDir store path so the directory-copy
+          # provisioning path is exercised alongside plain text entries.
+          wsMultiHarness = pkgs.writeText "ws-multi-harness.nix" ''
+            { pkgs, utils, workspaces }:
+            { workspaces."test-ws" = {
+                workspace.claude.rules."coding.md" = "# Claude rules\n";
+                workspace.claude.skills."demo-skill/SKILL.md" = "claude skill body\n";
+                workspace.claude.mcpServers."fs" = {
+                  command = "npx";
+                  args    = [ "-y" "server-fs" ];
+                };
+                workspace.claude.mcpServers."docs" = {
+                  url     = "https://docs.example.com/mcp";
+                  headers = { Authorization = "Bearer tok"; };
+                };
+                workspace.opencode.rules."team.md" = "# OpenCode rules\n";
+                workspace.opencode.skills."opencode-skill/SKILL.md" = "opencode skill body\n";
+                workspace.opencode.mcpServers."fs" = {
+                  command = "npx";
+                  args    = [ "-y" "server-fs" ];
+                  env     = { LOG = "info"; };
+                };
+                workspace.codex.rules."b.md" = "codex B";
+                workspace.codex.rules."a.md" = "codex A";
+                workspace.codex.skills."codex-skill/SKILL.md" = "codex skill body\n";
+                workspace.codex.mcpServers."fs" = {
+                  command = "npx";
+                  args    = [ "-y" "server-fs" ];
+                };
+                workspace.piagent.rules."p.md" = "piagent P";
+                workspace.piagent.skills."pi-skill".source = ${pkgs.writeTextDir "SKILL.md" "piagent skill body\n"};
+                workspace.piagent.mcpServers."fs" = {
+                  command = "npx";
+                  args    = [ "-y" "server-fs" ];
+                };
+                workspace.piagent.mcpServers."remote" = {
+                  url = "https://mcp.example.com/";
+                };
+                workspace.hermes.rules."main.md" = "hermes rules";
+                workspace.hermes.skills."hermes-skill/SKILL.md" = "hermes skill body\n";
+                workspace.hermes.mcpServers."fs" = {
+                  command = "npx";
+                  args    = [ "-y" "server-fs" ];
+                };
+              };
+            }
+          '';
+
+          wsCodexHttpMcp = pkgs.writeText "ws-codex-http-mcp.nix" ''
+            { pkgs, utils, workspaces }:
+            { workspaces."test-ws" = {
+                workspace.codex.mcpServers."remote" = {
+                  url = "https://mcp.example.com/";
+                };
+              };
+            }
+          '';
+
+          wsHarnessAlwaysAllow = pkgs.writeText "ws-harness-always-allow.nix" ''
+            { pkgs, utils, workspaces }:
+            { workspaces."test-ws" = {
+                workspace.opencode.mcpServers."x" = {
+                  command     = "npx";
+                  alwaysAllow = [ "search" ];
+                };
+              };
+            }
+          '';
+
+          wsDuplicateTarget = pkgs.writeText "ws-duplicate-target.nix" ''
+            { pkgs, utils, workspaces }:
+            { workspaces."test-ws" = {
+                workspace.file."AGENTS.md" = "# hand-written\n";
+                workspace.codex.rules."a.md" = "A";
+              };
+            }
+          '';
+
+          wsNativeFalseHarnessSource = pkgs.writeText "ws-native-false-harness-source.nix" ''
+            { pkgs, utils, workspaces }:
+            { workspaces."test-ws" = {
+                workspace.native = false;
+                workspace.claude.skills."my-skill".source = builtins.toFile "SKILL.md" "skill";
+              };
+            }
+          '';
+
         in
         {
           # ------------------------------------------------------------------
@@ -519,6 +607,126 @@
             in
             assert !result.success;
             pkgs.runCommand "native-override-forces-native-false" {} "touch $out";
+
+          # ------------------------------------------------------------------
+          # multi-harness-provisions-files
+          #
+          # A workspace exercising all five new harness namespaces must
+          # provision every expected target: rules and skills directories,
+          # the concatenated AGENTS.md / .hermes.md (with deterministic
+          # marker ordering), and each harness's native MCP config format.
+          # ------------------------------------------------------------------
+          multi-harness-provisions-files =
+            let ws = mkEngine {} "test-ws" wsMultiHarness; in
+            pkgs.runCommand "multi-harness-provisions-files" {
+              nativeBuildInputs = [ ws pkgs.gnugrep ];
+            } ''
+              target=$(mktemp -d)
+              workspace-test-ws "$target"
+
+              fail() { echo "FAIL: $1"; exit 1; }
+
+              # Rules (directory mode)
+              [ -f "$target/.claude/rules/coding.md" ]                                   || fail ".claude/rules/coding.md missing"
+              grep -q "Claude rules" "$target/.claude/rules/coding.md"                    || fail "claude rule content wrong"
+              [ -f "$target/.opencode/rule/team.md" ]                                     || fail ".opencode/rule/team.md missing"
+
+              # Skills (text entries and directory copy)
+              [ -f "$target/.claude/skills/demo-skill/SKILL.md" ]                         || fail ".claude/skills/demo-skill/SKILL.md missing"
+              [ -f "$target/.opencode/skills/opencode-skill/SKILL.md" ]                   || fail ".opencode/skills/opencode-skill/SKILL.md missing"
+              [ -f "$target/.codex/skills/codex-skill/SKILL.md" ]                         || fail ".codex/skills/codex-skill/SKILL.md missing"
+              [ -f "$target/.pi/skills/pi-skill/SKILL.md" ]                               || fail ".pi/skills/pi-skill/SKILL.md (directory copy) missing"
+              grep -q "piagent skill body" "$target/.pi/skills/pi-skill/SKILL.md"          || fail "piagent skill content wrong"
+              [ -f "$target/.hermes/skills/hermes-skill/SKILL.md" ]                       || fail ".hermes/skills/hermes-skill/SKILL.md missing"
+
+              # Concatenated rules files with deterministic marker order
+              [ -f "$target/AGENTS.md" ]                                                  || fail "AGENTS.md missing"
+              grep -q 'alice-workspace: workspace.codex.rules."a.md"' "$target/AGENTS.md" || fail "AGENTS.md missing codex a.md marker"
+              grep -q "codex A" "$target/AGENTS.md"                                       || fail "AGENTS.md missing codex fragment content"
+              grep -q 'alice-workspace: workspace.piagent.rules."p.md"' "$target/AGENTS.md" || fail "AGENTS.md missing piagent marker"
+              codex_line=$(grep -n 'alice-workspace: workspace.codex.rules' "$target/AGENTS.md" | head -1 | cut -d: -f1)
+              piagent_line=$(grep -n 'alice-workspace: workspace.piagent.rules' "$target/AGENTS.md" | head -1 | cut -d: -f1)
+              [ -n "$codex_line" ] && [ -n "$piagent_line" ]                              || fail "AGENTS.md markers not found"
+              [ "$codex_line" -lt "$piagent_line" ]                                       || fail "AGENTS.md marker order wrong (codex must precede piagent)"
+              a_line=$(grep -n 'alice-workspace: workspace.codex.rules."a.md"' "$target/AGENTS.md" | cut -d: -f1)
+              b_line=$(grep -n 'alice-workspace: workspace.codex.rules."b.md"' "$target/AGENTS.md" | cut -d: -f1)
+              [ "$a_line" -lt "$b_line" ]                                                 || fail "AGENTS.md fragment sort order wrong"
+              [ -f "$target/.hermes.md" ]                                                 || fail ".hermes.md missing"
+              grep -q 'alice-workspace: workspace.hermes.rules."main.md"' "$target/.hermes.md" || fail ".hermes.md missing marker"
+
+              # MCP config formats
+              [ -f "$target/.mcp.json" ]                                                  || fail ".mcp.json missing"
+              grep -q '"mcpServers"' "$target/.mcp.json"                                  || fail ".mcp.json missing mcpServers key"
+              grep -q '"type":"http"' "$target/.mcp.json"                                 || fail ".mcp.json missing http server"
+              [ -f "$target/opencode.json" ]                                              || fail "opencode.json missing"
+              grep -q '"local"' "$target/opencode.json"                                   || fail "opencode.json missing local type"
+              grep -q '"command":\["npx","-y","server-fs"\]' "$target/opencode.json"      || fail "opencode.json command array wrong"
+              [ -f "$target/.codex/config.toml" ]                                         || fail ".codex/config.toml missing"
+              grep -q '\[mcp_servers' "$target/.codex/config.toml"                        || fail ".codex/config.toml missing mcp_servers table"
+              grep -q 'command = "npx"' "$target/.codex/config.toml"                      || fail ".codex/config.toml missing command"
+              [ -f "$target/.pi/mcp.json" ]                                               || fail ".pi/mcp.json missing"
+              grep -q '"mcpServers"' "$target/.pi/mcp.json"                               || fail ".pi/mcp.json missing mcpServers key"
+              grep -q '"url":"https://mcp.example.com/"' "$target/.pi/mcp.json"           || fail ".pi/mcp.json missing remote server"
+              [ -f "$target/.hermes/mcp-servers.yaml" ]                                   || fail ".hermes/mcp-servers.yaml missing"
+              grep -q "config.yaml" "$target/.hermes/mcp-servers.yaml"                    || fail ".hermes/mcp-servers.yaml missing merge notice"
+              grep -q "^mcp_servers:" "$target/.hermes/mcp-servers.yaml"                  || fail ".hermes/mcp-servers.yaml missing mcp_servers key"
+              grep -q 'command: "npx"' "$target/.hermes/mcp-servers.yaml"                 || fail ".hermes/mcp-servers.yaml missing server entry"
+
+              echo "PASS: multi-harness-provisions-files verified"
+              touch $out
+            '';
+
+          # ------------------------------------------------------------------
+          # codex-http-mcp-rejected
+          #
+          # workspace.codex.mcpServers with a url (HTTP) entry must throw at
+          # Nix evaluation time — the Codex TOML format is stdio-only.
+          # ------------------------------------------------------------------
+          codex-http-mcp-rejected =
+            let
+              result = builtins.tryEval (mkEngine {} "test-ws" wsCodexHttpMcp);
+            in
+            assert !result.success;
+            pkgs.runCommand "codex-http-mcp-rejected" {} "touch $out";
+
+          # ------------------------------------------------------------------
+          # harness-always-allow-rejected
+          #
+          # alwaysAllow outside workspace.bob.mcpServers must throw at Nix
+          # evaluation time.
+          # ------------------------------------------------------------------
+          harness-always-allow-rejected =
+            let
+              result = builtins.tryEval (mkEngine {} "test-ws" wsHarnessAlwaysAllow);
+            in
+            assert !result.success;
+            pkgs.runCommand "harness-always-allow-rejected" {} "touch $out";
+
+          # ------------------------------------------------------------------
+          # duplicate-target-rejected
+          #
+          # A workspace.file entry colliding with a generated concatenated
+          # rules file must throw at Nix evaluation time.
+          # ------------------------------------------------------------------
+          duplicate-target-rejected =
+            let
+              result = builtins.tryEval (mkEngine {} "test-ws" wsDuplicateTarget);
+            in
+            assert !result.success;
+            pkgs.runCommand "duplicate-target-rejected" {} "touch $out";
+
+          # ------------------------------------------------------------------
+          # native-false-blocks-harness-source
+          #
+          # workspace.native = false with a source-based harness-namespace
+          # skills entry must throw at Nix evaluation time.
+          # ------------------------------------------------------------------
+          native-false-blocks-harness-source =
+            let
+              result = builtins.tryEval (mkEngine {} "test-ws" wsNativeFalseHarnessSource);
+            in
+            assert !result.success;
+            pkgs.runCommand "native-false-blocks-harness-source" {} "touch $out";
 
           # ------------------------------------------------------------------
           # alice-init-creates-file
