@@ -346,12 +346,29 @@ ensure_flakes_enabled_wsl() {
   success "Experimental features enabled inside $WSL_DISTRO."
 }
 
+# Resolve the store path providing bin/alice in the user's Nix profile inside
+# the WSL distribution (see alice_profile_provider for the rationale).
+alice_profile_provider_wsl() {
+  wsl_sh 'p="$HOME/.nix-profile/bin/alice"
+    if [ ! -e "$p" ] && [ -e "${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles/profile/bin/alice" ]; then
+      p="${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles/profile/bin/alice"
+    fi
+    if [ -e "$p" ]; then
+      readlink "$p" 2>/dev/null || true
+    fi' | tr -d '\r\n'
+}
+
 # Install the alice CLI inside the Ubuntu WSL distribution (run from native
 # Windows). Always uses the remote flake reference: the local checkout path
 # is a Windows path that does not exist inside WSL.
 install_alice_windows() {
   info "Installing alice into the user Nix profile inside $WSL_DISTRO …"
   info "Flake reference: ${FLAKE_REF_REMOTE}#alice"
+
+  if ! should_install_alice "$(alice_profile_provider_wsl)" "in the Nix profile inside $WSL_DISTRO"; then
+    info "alice is already available — nothing to do."
+    return 0
+  fi
 
   # `wsl.exe -- sh -c` runs a non-login, non-interactive shell that does not
   # source ~/.profile (where the single-user Nix installer registers PATH),
@@ -649,9 +666,59 @@ ensure_flakes_enabled() {
 # ---------------------------------------------------------------------------
 # Install the alice CLI into the user's Nix profile
 # ---------------------------------------------------------------------------
+# Resolve the store path that provides bin/alice in the user's Nix profile,
+# or nothing when the profile does not provide alice. `nix profile add` fails
+# with a conflicting-file error when another profile package already provides
+# bin/alice — most commonly the home-manager aggregate (`home-manager-path`),
+# whose store path contains the alice executable — so install_alice must check
+# for an existing provider first.
+alice_profile_provider() {
+  local bin="$HOME/.nix-profile/bin/alice"
+  if [ ! -e "$bin" ] \
+     && [ -e "${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles/profile/bin/alice" ]; then
+    bin="${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles/profile/bin/alice"
+  fi
+  if [ -e "$bin" ]; then
+    readlink "$bin" 2>/dev/null || true
+  fi
+}
+
+# Decide whether the alice installation should proceed, given the provider
+# store path ("" when the profile does not provide alice) and a location label
+# for the messages. Returns 0 to proceed (no provider, or an alice-owned
+# provider that `nix profile add` upgrades in place) and 1 after printing a
+# skip notice when another package (e.g. home-manager) already provides alice.
+should_install_alice() {
+  local provider="$1"
+  local where="$2"
+  if [ -n "$provider" ]; then
+    case "$provider" in
+      /nix/store/*-alice/bin/alice)
+        info "alice is already installed ${where} — upgrading to the latest version."
+        return 0
+        ;;
+      *)
+        warn "alice is already provided by another package ${where}:"
+        warn "  ${provider}"
+        warn "Skipping the alice installation to avoid a profile conflict."
+        warn "To install alice through this script instead, remove the other package first:"
+        warn "  nix profile list   # find the providing package"
+        warn "  nix profile remove <name>"
+        return 1
+        ;;
+    esac
+  fi
+  return 0
+}
+
 install_alice() {
   info "Installing alice into the user Nix profile …"
   info "Flake reference: ${FLAKE_REF}#alice"
+
+  if ! should_install_alice "$(alice_profile_provider)" "in the Nix profile"; then
+    info "alice is already available — nothing to do."
+    return 0
+  fi
 
   # `nix profile add` is idempotent for the same flake output:
   # re-running it when the package is already present upgrades to the latest
