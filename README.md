@@ -53,9 +53,12 @@ Platform notes:
   - alice is installed from the remote `git+ssh` flake, so your **SSH keys
     must be set up inside the Ubuntu WSL distribution** (Windows-side keys
     are not visible inside WSL).
-  - `--uninstall` must be run from *inside* the WSL distribution:
-    open the Ubuntu shell (`wsl -d Ubuntu`) and re-run
-    `bash alice-module/install.sh --uninstall` there.
+  - `--uninstall` can also be run from Git Bash: it removes alice and Nix
+    inside the Ubuntu distribution. It asks whether to also uninstall the
+    Ubuntu distribution itself — this **defaults to no**, since
+    unregistering deletes the entire distribution and everything in it.
+    Pass `--uninstall-wsl` (together with `--uninstall`) to answer yes
+    without prompting.
 
 ---
 

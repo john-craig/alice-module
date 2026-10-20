@@ -10,13 +10,18 @@
 #   Windows — run from Git Bash: sets up WSL 2 with the Ubuntu distribution
 #             (elevated `wsl --install -d Ubuntu`, UAC prompt), then installs
 #             Nix (single-user) and alice inside it. A restart may be needed;
-#             re-run the script afterwards to continue.
+#             re-run the script afterwards to continue. `--uninstall` from
+#             Git Bash removes them again, optionally unregistering the
+#             Ubuntu distribution (`--uninstall-wsl`).
 #
 # Usage
 # -----
 #   git clone git@github.ibm.com:alice-workspaces/alice-module.git
 #   bash alice-module/install.sh
 #   bash alice-module/install.sh --uninstall   # remove alice and Nix from the system
+#   bash alice-module/install.sh --uninstall --uninstall-wsl
+#                                 # also unregister the Ubuntu WSL distribution
+#                                 # (Windows only; deletes the whole distro)
 #
 # The script is idempotent: re-running it after a successful install is safe.
 
@@ -176,6 +181,13 @@ wsl_sh() {
 # Report only the exit status of a command run inside the WSL distribution.
 wsl_sh_ok() {
   wsl_sh "$1" >/dev/null 2>&1
+}
+
+# Run a shell command inside the Ubuntu WSL distribution as root. WSL allows
+# launching as root without a password — used for the privileged uninstall
+# steps, mirroring what the host-side uninstall does with sudo.
+wsl_sh_root() {
+  MSYS_NO_PATHCONV=1 wsl.exe -d "$WSL_DISTRO" -u root -- sh -c "$1"
 }
 
 # Detect whether WSL is installed. `wsl.exe --status` prints UTF-16LE text
@@ -374,6 +386,143 @@ Next steps:
   Full documentation: ${FLAKE_REF_REMOTE}
 
 EOF
+}
+
+# ---------------------------------------------------------------------------
+# Windows — WSL-mediated uninstall
+#
+# `--uninstall` run from native Windows drives the uninstall through
+# `wsl.exe`: alice and Nix are removed inside the Ubuntu distribution
+# (alice as the distro's default user, Nix as root via `wsl.exe -u root`).
+# Optionally the Ubuntu distribution itself can be unregistered
+# (`wsl.exe --unregister Ubuntu`) — via a prompt (default: no) or the
+# `--uninstall-wsl` flag. Unregistering deletes the entire distribution,
+# so the in-distro removal steps are skipped when it is chosen.
+# ---------------------------------------------------------------------------
+
+# Ask whether the Ubuntu WSL distribution itself should also be uninstalled
+# (default: no). Unregistering deletes the entire distribution and all data
+# in it — not only alice and Nix.
+confirm_uninstall_wsl() {
+  printf "\n"
+  printf "The Ubuntu WSL distribution itself can also be uninstalled.\n"
+  printf "${BOLD}${RED}WARNING:${RESET} unregistering deletes the ENTIRE Ubuntu\n"
+  printf "distribution and everything in it — not only alice and Nix.\n"
+  printf "\n"
+  printf "Also uninstall the $WSL_DISTRO WSL distribution? [y/N] "
+
+  local answer
+  read -r answer </dev/tty
+  case "$answer" in
+    [yY]|[yY][eE][sS]) ;;
+    *) return 1 ;;
+  esac
+  printf "\n"
+}
+
+# Unregister the Ubuntu WSL distribution. This deletes the entire
+# distribution filesystem — alice, Nix, and any other data in it.
+uninstall_wsl_distro() {
+  info "Unregistering the $WSL_DISTRO WSL distribution …"
+  if ! MSYS_NO_PATHCONV=1 wsl.exe --unregister "$WSL_DISTRO"; then
+    die "Failed to unregister the $WSL_DISTRO WSL distribution.\n\
+See the output above."
+  fi
+  success "The $WSL_DISTRO WSL distribution has been unregistered."
+}
+
+# Remove alice from the Nix profile inside the Ubuntu WSL distribution
+# (run from native Windows). Mirrors the host-side uninstall_alice.
+uninstall_alice_windows() {
+  if ! wsl_sh_ok 'test -x ~/.nix-profile/bin/nix'; then
+    info "Nix is not installed inside $WSL_DISTRO — skipping alice profile removal."
+    return
+  fi
+
+  # `wsl.exe -- sh -c` runs a non-login shell that does not source
+  # ~/.profile, so the Nix profile script must be sourced explicitly.
+  if ! wsl_sh ". \$HOME/.nix-profile/etc/profile.d/nix.sh && nix --extra-experimental-features nix-command profile list 2>/dev/null | grep -q '^Name: alice'"; then
+    info "alice was not found in the Nix profile inside $WSL_DISTRO — nothing to remove."
+    return
+  fi
+
+  info "Removing alice from the Nix profile inside $WSL_DISTRO …"
+  if ! wsl_sh ". \$HOME/.nix-profile/etc/profile.d/nix.sh && nix --extra-experimental-features nix-command profile list 2>/dev/null | awk '/^Name:/ { print \$2 }' | grep '^alice' | head -1 | while read -r name; do nix --extra-experimental-features nix-command profile remove \$name; done"; then
+    die "Failed to remove alice from the Nix profile inside $WSL_DISTRO.\n\
+See the output above."
+  fi
+
+  success "alice removed from the Nix profile inside $WSL_DISTRO."
+}
+
+# Remove Nix from inside the Ubuntu WSL distribution (run from native
+# Windows). Mirrors the host-side uninstall_nix_linux, executed as root via
+# `wsl.exe -u root` (no sudo password needed).
+uninstall_nix_windows() {
+  if ! wsl_sh_ok 'test -d /nix'; then
+    info "Nix does not appear to be installed inside $WSL_DISTRO (/nix not found). Skipping."
+    return
+  fi
+
+  info "Uninstalling Nix inside $WSL_DISTRO …"
+
+  # The removal runs as root, where $HOME resolves to /root — capture the
+  # default user's home so their profile files are removed as well.
+  local user_home
+  user_home="$(wsl_sh 'echo $HOME')"
+  case "$user_home" in
+    ""|*[[:space:]]*)
+      die "Could not determine a usable home directory inside $WSL_DISTRO."
+      ;;
+  esac
+
+  # 1. Stop and disable the daemon (no-op without systemd/daemon)
+  # 2. Remove Nix files (system-wide, default user, and root)
+  # 3. Remove build users and group
+  if ! wsl_sh_root "if command -v systemctl >/dev/null 2>&1; then systemctl stop nix-daemon.service 2>/dev/null || true; systemctl disable nix-daemon.socket nix-daemon.service 2>/dev/null || true; systemctl daemon-reload 2>/dev/null || true; fi; rm -rf /etc/nix /etc/profile.d/nix.sh /etc/tmpfiles.d/nix-daemon.conf /nix $user_home/.local/share/nix $user_home/.local/state/nix $user_home/.cache/nix $user_home/.nix-defexpr $user_home/.nix-profile $user_home/.nix-channels /root/.nix-channels /root/.nix-defexpr /root/.nix-profile /root/.cache/nix; for i in \$(seq 1 32); do userdel nixbld\$i 2>/dev/null || true; done; groupdel nixbld 2>/dev/null || true"; then
+    die "Failed to remove Nix inside $WSL_DISTRO. See the output above."
+  fi
+
+  # 4. Advisory: leftover Nix stanzas in system-wide shell init files.
+  wsl_sh_root "for f in /etc/bash.bashrc /etc/bashrc /etc/profile /etc/zsh/zshrc /etc/zshrc; do if [ -f \$f ] && grep -q nix-daemon \$f 2>/dev/null; then echo You may want to remove the Nix stanza from \$f manually.; fi; done" || true
+
+  success "Nix uninstalled from $WSL_DISTRO."
+}
+
+# Uninstall alice and Nix from the Ubuntu WSL distribution, driven from
+# native Windows via wsl.exe. Optionally unregisters the whole distribution.
+# Argument: 1 = also unregister the Ubuntu distribution (--uninstall-wsl).
+uninstall_windows() {
+  local remove_distro="${1:-0}"
+
+  confirm_uninstall
+
+  # Nothing to do when WSL or the Ubuntu distribution is absent.
+  if ! wsl_present; then
+    info "WSL is not installed — nothing to uninstall."
+    success "Uninstall complete."
+    return
+  fi
+  if ! wsl_sh_ok true; then
+    info "The $WSL_DISTRO WSL distribution is not installed — nothing to uninstall."
+    success "Uninstall complete."
+    return
+  fi
+
+  if [ "$remove_distro" -ne 1 ] && confirm_uninstall_wsl; then
+    remove_distro=1
+  fi
+
+  if [ "$remove_distro" -eq 1 ]; then
+    # Unregistering deletes the entire distribution — alice and Nix go
+    # with it, so the in-distro removal steps are skipped.
+    uninstall_wsl_distro
+  else
+    uninstall_alice_windows
+    uninstall_nix_windows
+  fi
+
+  success "Uninstall complete."
 }
 
 # ---------------------------------------------------------------------------
@@ -725,31 +874,46 @@ confirm_uninstall() {
 main() {
   # Parse flags
   local do_uninstall=0
+  local do_uninstall_wsl=0
   for arg in "$@"; do
     case "$arg" in
-      --uninstall) do_uninstall=1 ;;
-      *) die "Unknown argument: $arg\nUsage: $0 [--uninstall]" ;;
+      --uninstall)     do_uninstall=1 ;;
+      --uninstall-wsl) do_uninstall_wsl=1 ;;
+      *) die "Unknown argument: $arg\nUsage: $0 [--uninstall] [--uninstall-wsl]" ;;
     esac
   done
+
+  # --uninstall-wsl answers the Ubuntu-distribution removal prompt
+  # affirmatively; it makes no sense without --uninstall.
+  if [ "$do_uninstall_wsl" -eq 1 ] && [ "$do_uninstall" -ne 1 ]; then
+    die "--uninstall-wsl is only valid together with --uninstall.\n\
+Usage: $0 [--uninstall] [--uninstall-wsl]"
+  fi
 
   local os
   os="$(detect_os)"
   info "Detected platform: ${os}"
 
   if [ "$do_uninstall" -eq 1 ]; then
-    if [ "$os" = "windows" ]; then
-      die "On Windows the uninstall must be run from inside the WSL distribution.\n\
-Open the $WSL_DISTRO shell (run \"wsl -d $WSL_DISTRO\" from PowerShell) and\n\
-re-run this script there:\n\
-  bash alice-module/install.sh --uninstall"
+    # --uninstall-wsl unregisters the Ubuntu WSL distribution — only
+    # possible from the Windows side, not from inside WSL itself.
+    if [ "$do_uninstall_wsl" -eq 1 ] && [ "$os" != "windows" ]; then
+      die "--uninstall-wsl can only be used from native Windows (Git Bash),\n\
+where the Ubuntu WSL distribution is unregistered from the Windows side."
     fi
-    confirm_uninstall
-    uninstall_alice
-    case "$os" in
-      linux|wsl) uninstall_nix_linux  ;;
-      macos)     uninstall_nix_macos  ;;
-    esac
-    success "Uninstall complete."
+
+    if [ "$os" != "windows" ]; then
+      confirm_uninstall
+      uninstall_alice
+      case "$os" in
+        linux|wsl) uninstall_nix_linux  ;;
+        macos)     uninstall_nix_macos  ;;
+      esac
+      success "Uninstall complete."
+      return
+    fi
+
+    uninstall_windows "$do_uninstall_wsl"
     return
   fi
 
