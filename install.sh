@@ -18,10 +18,15 @@
 # -----
 #   git clone git@github.ibm.com:alice-workspaces/alice-module.git
 #   bash alice-module/install.sh
+#   bash alice-module/install.sh --yes         # skip the install-path confirmation
+#                                 # prompts (manager approval, WSL setup)
 #   bash alice-module/install.sh --uninstall   # remove alice and Nix from the system
 #   bash alice-module/install.sh --uninstall --uninstall-wsl
 #                                 # also unregister the Ubuntu WSL distribution
 #                                 # (Windows only; deletes the whole distro)
+#
+# The uninstall confirmation prompts are always interactive; --yes never
+# skips them.
 #
 # The script is idempotent: re-running it after a successful install is safe.
 
@@ -55,6 +60,11 @@ if [ -f "$REPO_DIR/flake.nix" ]; then
 else
   FLAKE_REF="$FLAKE_REF_REMOTE"
 fi
+
+# Non-interactive mode (--yes): assume "yes" at the install-path confirmation
+# prompts (manager approval, WSL setup). The uninstall prompts are never
+# skipped — silent uninstalls must stay impossible.
+ASSUME_YES=0
 
 # ---------------------------------------------------------------------------
 # OS detection
@@ -216,6 +226,10 @@ Re-run this script to try again."
 # Confirm that WSL 2 + Ubuntu may be installed (an administrator prompt
 # will appear).
 confirm_wsl_setup() {
+  if [ "$ASSUME_YES" -eq 1 ]; then
+    info "WSL setup approval assumed (--yes)."
+    return 0
+  fi
   printf "\n"
   printf "This will enable WSL 2 and install the Ubuntu distribution on your\n"
   printf "system. An administrator (UAC) prompt will appear to approve it.\n"
@@ -879,7 +893,8 @@ main() {
     case "$arg" in
       --uninstall)     do_uninstall=1 ;;
       --uninstall-wsl) do_uninstall_wsl=1 ;;
-      *) die "Unknown argument: $arg\nUsage: $0 [--uninstall] [--uninstall-wsl]" ;;
+      --yes)           ASSUME_YES=1 ;;
+      *) die "Unknown argument: $arg\nUsage: $0 [--uninstall] [--uninstall-wsl] [--yes]" ;;
     esac
   done
 
@@ -887,7 +902,7 @@ main() {
   # affirmatively; it makes no sense without --uninstall.
   if [ "$do_uninstall_wsl" -eq 1 ] && [ "$do_uninstall" -ne 1 ]; then
     die "--uninstall-wsl is only valid together with --uninstall.\n\
-Usage: $0 [--uninstall] [--uninstall-wsl]"
+Usage: $0 [--uninstall] [--uninstall-wsl] [--yes]"
   fi
 
   local os
@@ -942,6 +957,10 @@ where the Ubuntu WSL distribution is unregistered from the Windows side."
 }
 
 confirm_approval() {
+  if [ "$ASSUME_YES" -eq 1 ]; then
+    info "Manager approval assumed (--yes)."
+    return 0
+  fi
   printf "${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}\n"
   printf "${BOLD}  Important: Open Source Software Notice${RESET}\n"
   printf "${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}\n"
