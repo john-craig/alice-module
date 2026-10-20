@@ -10,6 +10,55 @@ setting up Bob workspaces.  It ships two complementary usage modes:
 
 ---
 
+## Installation
+
+The [`install.sh`](install.sh) script bootstraps Nix and installs the `alice`
+CLI into your Nix profile:
+
+```bash
+git clone git+ssh://git@github.ibm.com/alice-workspaces/alice-module.git
+bash alice-module/install.sh
+```
+
+The script is idempotent — re-running it after a successful install is safe
+(completed steps are detected and skipped). It asks for manager approval
+before installing Nix. To remove alice and Nix again, run
+`bash alice-module/install.sh --uninstall`.
+
+Platform notes:
+
+- **Linux** — installs single-user Nix by default (multi-user if a daemon
+  install is already present).
+- **WSL** — running the script inside any WSL distro installs plain
+  single-user Nix, exactly like native Linux. A preinstalled Nix (e.g. in
+  NixOS-WSL) is detected and skipped.
+- **macOS** — installs multi-user Nix via <https://nixos.org/download/>.
+- **Windows** — run the script from **Git Bash**. It sets up WSL 2 with the
+  Ubuntu distribution as a prerequisite (an elevated
+  `wsl --install -d Ubuntu` — a UAC prompt appears), then installs Nix
+  (single-user) and alice *inside* the Ubuntu WSL distribution:
+
+  ```bash
+  # from Git Bash on Windows
+  bash alice-module/install.sh
+  ```
+
+  A system restart may be required after the WSL setup; simply re-run the
+  script afterwards to continue (nothing is persisted between runs — the
+  script detects what is already done). On first launch of the Ubuntu
+  terminal, create your Linux user when prompted.
+
+  Two things to note about the Windows flow:
+
+  - alice is installed from the remote `git+ssh` flake, so your **SSH keys
+    must be set up inside the Ubuntu WSL distribution** (Windows-side keys
+    are not visible inside WSL).
+  - `--uninstall` must be run from *inside* the WSL distribution:
+    open the Ubuntu shell (`wsl -d Ubuntu`) and re-run
+    `bash alice-module/install.sh --uninstall` there.
+
+---
+
 ## Quick start — `alice switch`
 
 The fastest path.  No downstream flake required.

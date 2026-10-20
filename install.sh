@@ -4,9 +4,13 @@
 # Supported platforms
 # -------------------
 #   Linux   — single-user Nix installation by default (multi-user if already present)
+#   WSL     — plain single-user Nix installation, like native Linux (a
+#             preinstalled Nix, e.g. in NixOS-WSL, is detected and skipped)
 #   macOS   — multi-user Nix installation via https://nixos.org/download/
-#   Windows — NixOS-WSL via https://github.com/nix-community/NixOS-WSL
-#             (must be run inside an existing WSL 2 shell)
+#   Windows — run from Git Bash: sets up WSL 2 with the Ubuntu distribution
+#             (elevated `wsl --install -d Ubuntu`, UAC prompt), then installs
+#             Nix (single-user) and alice inside it. A restart may be needed;
+#             re-run the script afterwards to continue.
 #
 # Usage
 # -----
@@ -37,10 +41,14 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 
 # The flake reference used for `nix run` / `nix profile install`.
 # When running from a local clone we use the repo dir; otherwise the upstream URL.
+# The remote URL is also used for every install driven from native Windows:
+# the local checkout path is a Windows path that does not exist inside WSL.
+FLAKE_REF_REMOTE="git+ssh://git@github.ibm.com/alice-workspaces/alice-module.git"
+
 if [ -f "$REPO_DIR/flake.nix" ]; then
   FLAKE_REF="$REPO_DIR"
 else
-  FLAKE_REF="git+ssh://git@github.ibm.com/alice-workspaces/alice-module.git"
+  FLAKE_REF="$FLAKE_REF_REMOTE"
 fi
 
 # ---------------------------------------------------------------------------
@@ -58,10 +66,9 @@ detect_os() {
       fi
       ;;
     Darwin*) echo "macos" ;;
-    CYGWIN*|MINGW*|MSYS*)
-      die "Please run this script inside a WSL 2 shell, not native Windows. \
-See https://github.com/nix-community/NixOS-WSL for setup instructions."
-      ;;
+    # Git Bash / Cygwin / MSYS on native Windows — the installer bootstraps
+    # WSL 2 + Ubuntu itself (see the Windows section below).
+    CYGWIN*|MINGW*|MSYS*) echo "windows" ;;
     *) die "Unsupported operating system: $(uname -s)" ;;
   esac
 }
@@ -141,53 +148,232 @@ Please open a new shell and re-run this script, or source the Nix profile manual
 }
 
 # ---------------------------------------------------------------------------
-# WSL 2 — NixOS-WSL
+# Windows — WSL 2 + Ubuntu bootstrap
 #
-# NixOS-WSL provides a full NixOS distribution running under WSL 2.  It is
-# set up by importing a tarball into WSL, so this function guides the user
-# through the steps rather than attempting fully unattended automation (which
-# would require Windows-side PowerShell / wsl.exe commands that cannot be
-# issued from within a Linux shell).
+# When run from native Windows (Git Bash / MSYS / Cygwin), the installer sets
+# up WSL 2 with the Ubuntu distribution as a prerequisite (an elevated
+# `wsl --install -d Ubuntu` via powershell.exe shows a UAC prompt), then
+# installs Nix (single-user) and alice inside that distribution by running
+# commands through `wsl.exe`. This mirrors the installer flow of the alice
+# VS Code extension.
+#
+# WSL setup may require a system restart. The flow is stateless: no progress
+# is persisted; the user simply re-runs the script and completed steps are
+# detected and skipped.
 # ---------------------------------------------------------------------------
-install_nix_wsl() {
-  if nix_is_installed; then
-    info "Nix is already installed ($(nix --version)). Skipping."
+
+# WSL distribution used for all WSL-side operations (the alice extension
+# installer also hardcodes Ubuntu).
+WSL_DISTRO="Ubuntu"
+
+# Run a shell command inside the Ubuntu WSL distribution. MSYS_NO_PATHCONV=1
+# stops Git Bash from rewriting POSIX-looking arguments when invoking native
+# Windows executables.
+wsl_sh() {
+  MSYS_NO_PATHCONV=1 wsl.exe -d "$WSL_DISTRO" -- sh -c "$1"
+}
+
+# Report only the exit status of a command run inside the WSL distribution.
+wsl_sh_ok() {
+  wsl_sh "$1" >/dev/null 2>&1
+}
+
+# Detect whether WSL is installed. `wsl.exe --status` prints UTF-16LE text
+# that garbles bash capture, so only its exit code is used.
+wsl_present() {
+  if ! command -v wsl.exe >/dev/null 2>&1; then
+    die "wsl.exe was not found on PATH.\n\
+WSL requires a recent Windows 10 or Windows 11; please update Windows,\n\
+or run this script from inside an existing WSL shell."
+  fi
+  MSYS_NO_PATHCONV=1 wsl.exe --status >/dev/null 2>&1
+}
+
+# Install WSL 2 with the Ubuntu distribution from an elevated process
+# (Start-Process -Verb RunAs shows the UAC prompt; -Wait blocks until it
+# finishes). Mirrors the alice extension installer.
+install_wsl_elevated() {
+  info "Launching elevated WSL installation — accept the UAC prompt …"
+  if ! MSYS_NO_PATHCONV=1 powershell.exe -NoProfile -Command \
+       "Start-Process wsl -ArgumentList '--install -d $WSL_DISTRO' -Verb RunAs -Wait"; then
+    die "WSL installation failed or was cancelled at the UAC prompt.\n\
+Re-run this script to try again."
+  fi
+}
+
+# Confirm that WSL 2 + Ubuntu may be installed (an administrator prompt
+# will appear).
+confirm_wsl_setup() {
+  printf "\n"
+  printf "This will enable WSL 2 and install the Ubuntu distribution on your\n"
+  printf "system. An administrator (UAC) prompt will appear to approve it.\n"
+  printf "\n"
+  printf "Proceed? [y/N] "
+  local answer
+  read -r answer </dev/tty
+  case "$answer" in
+    [yY]|[yY][eE][sS]) ;;
+    *) die "WSL setup cancelled. No changes were made." ;;
+  esac
+  printf "\n"
+}
+
+# Notice printed after WSL or the Ubuntu distribution has been installed:
+# a restart may be required, Ubuntu must be launched once to create the
+# Linux user, and the script must be re-run to continue.
+print_wsl_restart_notice() {
+  cat <<EOF
+
+${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}
+${BOLD}  WSL 2 and Ubuntu have been set up${RESET}
+${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}
+
+  1. A system restart may be required to finish the WSL setup.
+
+  2. After restarting (or if no restart was needed), launch the Ubuntu
+     terminal once — run "wsl -d $WSL_DISTRO" from PowerShell, or open
+     "Ubuntu" from the Start menu — and create your Linux user if you
+     are prompted to do so.
+
+  3. Re-run this script to continue with the Nix and alice installation:
+
+       bash alice-module/install.sh
+
+  The installer is stateless — it detects what is already done and
+  continues from there.
+
+EOF
+}
+
+# Ensure WSL is installed and the Ubuntu distribution is usable. Exits the
+# script (successfully) whenever WSL or the distribution was (re)installed,
+# because a restart or a first launch may be required before anything can
+# run inside the distro.
+install_wsl_ubuntu() {
+  if wsl_present; then
+    info "WSL is already installed."
+  else
+    warn "WSL is not installed on this system."
+    confirm_wsl_setup
+    install_wsl_elevated
+    print_wsl_restart_notice
+    exit 0
+  fi
+
+  # WSL is installed — make sure the Ubuntu distribution exists and runs.
+  if ! wsl_sh_ok true; then
+    info "The $WSL_DISTRO WSL distribution is not installed."
+    info "Installing the $WSL_DISTRO distribution …"
+    if ! MSYS_NO_PATHCONV=1 wsl.exe --install -d "$WSL_DISTRO"; then
+      warn "Distribution install failed — retrying elevated …"
+      install_wsl_elevated
+    fi
+    print_wsl_restart_notice
+    exit 0
+  fi
+
+  info "The $WSL_DISTRO WSL distribution is ready."
+}
+
+# Install single-user Nix inside the Ubuntu WSL distribution (run from
+# native Windows).
+install_nix_windows() {
+  if wsl_sh_ok 'test -x ~/.nix-profile/bin/nix'; then
+    info "Nix is already installed inside $WSL_DISTRO. Skipping."
     return
   fi
 
-  # Detect whether we are already inside NixOS-WSL (nixos-version will exist)
-  if command -v nixos-version >/dev/null 2>&1; then
-    info "Already running inside NixOS-WSL. Skipping Nix setup."
+  # Same curl requirement as the Linux path, checked inside the distro.
+  if ! wsl_sh_ok 'command -v curl >/dev/null 2>&1'; then
+    die "curl is required inside the $WSL_DISTRO WSL distribution but was not found.\n\
+Open the Ubuntu shell and install it, then re-run this script:\n\
+  sudo apt-get install -y curl"
+  fi
+
+  info "Installing Nix (single-user) inside $WSL_DISTRO …"
+  if ! wsl_sh "curl --proto '=https' --tlsv1.2 -L https://nixos.org/nix/install | sh -s -- --no-daemon"; then
+    die "The Nix installer failed inside $WSL_DISTRO. See the output above."
+  fi
+
+  if ! wsl_sh_ok 'test -x ~/.nix-profile/bin/nix'; then
+    die "Nix was installed inside $WSL_DISTRO but does not appear to be functional.\n\
+Open the Ubuntu shell and re-run this script, or source the Nix profile:\n\
+  . \$HOME/.nix-profile/etc/profile.d/nix.sh"
+  fi
+
+  success "Nix installed successfully inside $WSL_DISTRO."
+}
+
+# Enable the nix-command/flakes experimental features for the single-user
+# Nix install inside the Ubuntu WSL distribution (user-level config, no
+# daemon). The host-side ensure_flakes_enabled() must not be used on the
+# Windows path — it would write to the Windows-side home directory.
+ensure_flakes_enabled_wsl() {
+  if wsl_sh_ok '[ -f /etc/nix/nix.conf ] && grep -q nix-command /etc/nix/nix.conf && grep -q flakes /etc/nix/nix.conf' \
+     || wsl_sh_ok '[ -f ~/.config/nix/nix.conf ] && grep -q nix-command ~/.config/nix/nix.conf && grep -q flakes ~/.config/nix/nix.conf'; then
+    info "Experimental features already configured inside $WSL_DISTRO."
     return
   fi
 
-  warn "Nix is not yet installed in this WSL environment."
-  cat <<'INSTRUCTIONS'
+  info "Enabling Nix experimental features: nix-command flakes (inside $WSL_DISTRO) …"
+  wsl_sh "mkdir -p ~/.config/nix; if [ -f ~/.config/nix/nix.conf ] && grep -q experimental-features ~/.config/nix/nix.conf; then sed -i 's/^experimental-features\s*=.*/experimental-features = nix-command flakes/' ~/.config/nix/nix.conf; else echo experimental-features = nix-command flakes >> ~/.config/nix/nix.conf; fi"
+  success "Experimental features enabled inside $WSL_DISTRO."
+}
 
-╔══════════════════════════════════════════════════════════════════════════════╗
-║  NixOS-WSL setup required                                                   ║
-╟──────────────────────────────────────────────────────────────────────────────╢
-║  NixOS-WSL requires a one-time manual setup from the Windows side:          ║
-║                                                                              ║
-║  1. Download the latest NixOS-WSL release tarball from:                     ║
-║       https://github.com/nix-community/NixOS-WSL/releases/latest            ║
-║     (file: nixos-wsl.tar.gz)                                                 ║
-║                                                                              ║
-║  2. Open PowerShell (or Windows Terminal) as a normal user and run:         ║
-║       wsl --import NixOS %USERPROFILE%\NixOS \path\to\nixos-wsl.tar.gz      ║
-║                                                                              ║
-║  3. Start the NixOS distribution:                                            ║
-║       wsl -d NixOS                                                           ║
-║                                                                              ║
-║  4. Inside the NixOS shell, re-run this installer:                          ║
-║       bash /path/to/install.sh                                               ║
-║                                                                              ║
-║  Full documentation: https://github.com/nix-community/NixOS-WSL            ║
-╚══════════════════════════════════════════════════════════════════════════════╝
+# Install the alice CLI inside the Ubuntu WSL distribution (run from native
+# Windows). Always uses the remote flake reference: the local checkout path
+# is a Windows path that does not exist inside WSL.
+install_alice_windows() {
+  info "Installing alice into the user Nix profile inside $WSL_DISTRO …"
+  info "Flake reference: ${FLAKE_REF_REMOTE}#alice"
 
-INSTRUCTIONS
+  # `wsl.exe -- sh -c` runs a non-login, non-interactive shell that does not
+  # source ~/.profile (where the single-user Nix installer registers PATH),
+  # so the Nix profile script must be sourced explicitly.
+  if ! wsl_sh ". \$HOME/.nix-profile/etc/profile.d/nix.sh && nix profile add ${FLAKE_REF_REMOTE}#alice"; then
+    die "Failed to install alice inside $WSL_DISTRO.\n\
+Check the output above — the git+ssh flake reference requires SSH access to\n\
+github.ibm.com from inside the WSL distribution (Windows-side SSH keys are\n\
+not visible inside WSL)."
+  fi
 
-  die "Please complete the NixOS-WSL setup above and then re-run this script."
+  success "alice installed inside $WSL_DISTRO."
+}
+
+# Post-install instructions for the Windows (WSL) flow.
+print_next_steps_windows() {
+  cat <<EOF
+
+${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}
+${GREEN}${BOLD}  alice-module installed successfully!${RESET}
+${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}
+
+Nix and alice are installed inside the $WSL_DISTRO WSL distribution.
+
+Next steps:
+
+  1. Open the Ubuntu WSL shell:
+       wsl -d $WSL_DISTRO
+
+  2. Ensure ~/.nix-profile/bin is on your PATH (added automatically by
+     the Nix installer in login shells):
+       export PATH="\$HOME/.nix-profile/bin:\$PATH"
+
+  3. Create a workspace config in your project:
+       alice init
+
+  4. Provision the workspace:
+       alice switch
+
+  Note: alice is installed from a private git+ssh flake
+  (${FLAKE_REF_REMOTE}) — your SSH keys must be set up inside the
+  Ubuntu WSL distribution for it to be reachable.
+
+  Re-running this script is safe: completed steps are skipped.
+
+  Full documentation: ${FLAKE_REF_REMOTE}
+
+EOF
 }
 
 # ---------------------------------------------------------------------------
@@ -551,6 +737,12 @@ main() {
   info "Detected platform: ${os}"
 
   if [ "$do_uninstall" -eq 1 ]; then
+    if [ "$os" = "windows" ]; then
+      die "On Windows the uninstall must be run from inside the WSL distribution.\n\
+Open the $WSL_DISTRO shell (run \"wsl -d $WSL_DISTRO\" from PowerShell) and\n\
+re-run this script there:\n\
+  bash alice-module/install.sh --uninstall"
+    fi
     confirm_uninstall
     uninstall_alice
     case "$os" in
@@ -564,11 +756,16 @@ main() {
   confirm_approval
 
   case "$os" in
-    linux)
+    linux|wsl)
       install_nix_linux
       ;;
-    wsl)
-      install_nix_wsl
+    windows)
+      install_wsl_ubuntu
+      install_nix_windows
+      ensure_flakes_enabled_wsl
+      install_alice_windows
+      print_next_steps_windows
+      return
       ;;
     macos)
       install_nix_macos
