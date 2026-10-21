@@ -117,7 +117,8 @@ pkgs.writeShellApplication {
                               writing the starter template. <ref> is a flake URI
                               (git+ssh://…, github:…) or a local flake directory;
                               the flake must expose the workspace as a
-                              workspaceConfigurations.<name> output.
+                              workspaceConfigurations.<name> output (or
+                              workspaceConfigurations.<system>.<name>).
       -n, --name <name>      Workspace to recreate (only valid with --flake).
                              Optional when the flake exposes exactly one workspace.
       -h, --help             Show this help message.
@@ -154,10 +155,14 @@ pkgs.writeShellApplication {
     # init_from_flake — generate .alice/workspace.nix as a live re-export of a
     # workspace published by a flake (implements `alice init --flake`).
     #
-    # The flake must expose the workspace as workspaceConfigurations.<name>
-    # (a wsCfg object built with mkWorkspaceConfig). The generated file
-    # re-exports wsCfg.configBlock together with wsCfg.extraModules, so
-    # `alice switch` re-evaluates the upstream workspace on every run.
+    # The flake must expose the workspace under a workspaceConfigurations
+    # output (wsCfg objects built with mkWorkspaceConfig), keyed either by
+    # name directly (flat) or by system first
+    # (workspaceConfigurations.<system>.<name>, like packages/apps). The
+    # generated file re-exports wsCfg.configBlock together with
+    # wsCfg.extraModules, so `alice switch` re-evaluates the upstream
+    # workspace on every run; system-keyed workspaces are resolved through
+    # builtins.currentSystem at switch time.
     # ---------------------------------------------------------------------------
 
     # Escape a string for embedding inside a Nix double-quoted string literal.
@@ -188,16 +193,41 @@ pkgs.writeShellApplication {
 
       echo "alice: looking up workspaces in ''${ref} ..."
 
-      # List the workspaces the flake publishes (newline-separated). A flake
-      # without a workspaceConfigurations output yields an empty list.
-      local names
-      if ! names="$(nix eval --impure --raw --expr \
-          "builtins.concatStringsSep \"\\n\" (builtins.attrNames ((builtins.getFlake \"''${ref_escaped}\").workspaceConfigurations or {}))" 2>/dev/null)"; then
+      # Detect the layout of the flake's workspaceConfigurations output and
+      # list the workspaces it publishes (newline-separated):
+      #
+      #   flat   — workspaceConfigurations.<name>: one wsCfg per name
+      #   system — workspaceConfigurations.<system>.<name>: per-system
+      #            attrsets of wsCfg objects, mirroring packages/apps
+      #
+      # A system-keyed output is recognized by an attribute named after the
+      # current system whose value is not itself a wsCfg (no configBlock),
+      # so a flat output with a system-named workspace is not misdetected.
+      # The expression selects via hasAttr/getAttr instead of dynamic
+      # attribute selection, because the embedded string is subject to
+      # both bash and Nix interpolation.
+      #
+      # The first output line is the layout marker, the rest the names. A
+      # flake without a workspaceConfigurations output yields no names.
+      local layout_and_names layout names
+      if ! layout_and_names="$(nix eval --impure --raw --expr \
+          "let \
+           wcs = ((builtins.getFlake \"''${ref_escaped}\").workspaceConfigurations or {}); \
+           sys = builtins.currentSystem; \
+           hasSys = builtins.hasAttr sys wcs; \
+           bucket = if hasSys then builtins.getAttr sys wcs else {}; \
+           systemKeyed = hasSys && !(bucket ? configBlock); \
+           selected = if systemKeyed then bucket else wcs; \
+           in \
+           (if systemKeyed then \"system\" else \"flat\") + \"\\n\" + \
+           builtins.concatStringsSep \"\\n\" (builtins.attrNames selected)" 2>/dev/null)"; then
         echo "alice init: could not evaluate flake reference: ''${raw_ref}" >&2
         echo "  Check the reference, and that the nix-command and flakes" >&2
         echo "  experimental features are enabled." >&2
         exit 1
       fi
+      layout="''${layout_and_names%%$'\n'*}"
+      names="''${layout_and_names#*$'\n'}"
 
       local -a available=()
       local line
@@ -211,8 +241,9 @@ pkgs.writeShellApplication {
         echo "alice init: flake ''${ref} does not expose any workspaces under a" >&2
         echo "  workspaceConfigurations output." >&2
         echo "  For a workspace to be recreatable with 'alice init --flake', the" >&2
-        echo "  publishing flake must expose it as workspaceConfigurations.<name>," >&2
-        echo "  built with alice-module's mkWorkspaceConfig." >&2
+        echo "  publishing flake must expose it as workspaceConfigurations.<name>" >&2
+        echo "  (or workspaceConfigurations.<system>.<name>), built with" >&2
+        echo "  alice-module's mkWorkspaceConfig." >&2
         exit 1
       fi
 
@@ -247,6 +278,21 @@ pkgs.writeShellApplication {
       local name_escaped
       name_escaped="$(nix_escape_string "$name")"
 
+      # Selection into the flake's workspaceConfigurations output. Flat
+      # publishers are keyed by name directly; system-keyed publishers
+      # (workspaceConfigurations.<system>.<name>) are selected through
+      # builtins.currentSystem in the generated file, so every `alice
+      # switch` re-exports the workspace of the machine it runs on.
+      local sel_expr="" sel_comment=""
+      if [ "$layout" = "system" ]; then
+        # The current-system selector in sel_expr must reach the generated
+        # file literally — it is expanded by Nix at switch time, not by
+        # bash here.
+        # shellcheck disable=SC2016
+        sel_expr='.''${builtins.currentSystem}'
+        sel_comment=" # per-system flake: resolved for the current system on every switch"
+      fi
+
       cat > "$dest" <<WORKSPACE_NIX_FROM_FLAKE
     # .alice/workspace.nix
     #
@@ -267,7 +313,7 @@ pkgs.writeShellApplication {
 
     let
       sourceFlake = builtins.getFlake "''${ref_escaped}";
-      wsCfg = sourceFlake.workspaceConfigurations."''${name_escaped}";
+      wsCfg = sourceFlake.workspaceConfigurations''${sel_expr}."''${name_escaped}";''${sel_comment}
     in
     {
       workspaces."''${name_escaped}" =

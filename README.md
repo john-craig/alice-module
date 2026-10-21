@@ -134,14 +134,26 @@ absolute `path:` reference:
 alice init --flake ~/src/my-flake --name my-ws
 ```
 
-The flake must expose the workspace as a `workspaceConfigurations.<name>`
-output, built with `mkWorkspaceConfig`:
+The flake must expose the workspace under a `workspaceConfigurations`
+output, built with `mkWorkspaceConfig`. Two layouts are supported — keyed
+by name directly:
 
 ```nix
 # in the publishing flake's outputs
 workspaceConfigurations.my-ws =
   alice-module.lib.mkWorkspaceConfigIn pkgs self "my-ws" ./workspaces/my-ws/default.nix {};
 ```
+
+or keyed by system first, mirroring the `packages`/`apps` convention:
+
+```nix
+workspaceConfigurations = forEachSystem (system:
+  { my-ws = /* mkWorkspaceConfig … */; });
+```
+
+For a system-keyed flake, the generated file selects the workspace through
+`builtins.currentSystem`, so it is resolved for the machine you run
+`alice switch` on.
 
 When `--name` is omitted and the flake exposes exactly one workspace, that
 workspace is selected automatically; with several workspaces the command

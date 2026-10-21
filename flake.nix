@@ -963,8 +963,9 @@
               export NIX_MOCK_NAMES="$work/names"
 
               # Explicit --name: the file re-exports that workspace from the
-              # verbatim URI reference.
-              printf '%s\n' sample-workspace extended-workspace > "$NIX_MOCK_NAMES"
+              # verbatim URI reference. The first mocked line is the layout
+              # marker emitted by the validation eval, the rest the names.
+              printf '%s\n' flat sample-workspace extended-workspace > "$NIX_MOCK_NAMES"
               t1="$work/t1"; mkdir -p "$t1"
               alice init --flake git+ssh://git@github.ibm.com/alice-workspaces/some-flake.git --name sample-workspace --target "$t1"
               dest="$t1/.alice/workspace.nix"
@@ -978,13 +979,28 @@
               grep -F 'builtins.getFlake "path:' "$t2/.alice/workspace.nix"
 
               # A flake exposing exactly one workspace is selected without --name.
-              printf '%s\n' only-ws > "$NIX_MOCK_NAMES"
+              printf '%s\n' flat only-ws > "$NIX_MOCK_NAMES"
               t3="$work/t3"; mkdir -p "$t3"
               alice init --flake git+ssh://example.com/x.git --target "$t3"
               grep -F 'workspaceConfigurations."only-ws"' "$t3/.alice/workspace.nix"
 
+              # System-keyed publisher (workspaceConfigurations.<system>.<name>):
+              # the generated file selects through builtins.currentSystem.
+              printf '%s\n' system workspace-bootstrap > "$NIX_MOCK_NAMES"
+              t3b="$work/t3b"; mkdir -p "$t3b"
+              alice init --flake git+ssh://example.com/x.git --name workspace-bootstrap --target "$t3b"
+              grep -F 'workspaceConfigurations.''${builtins.currentSystem}."workspace-bootstrap"' "$t3b/.alice/workspace.nix"
+              grep -F 'wsCfg.configBlock // { extraModules = wsCfg.extraModules; }' "$t3b/.alice/workspace.nix"
+
+              # A system-keyed flake exposing exactly one workspace is also
+              # selected without --name, from the current system's attrset.
+              printf '%s\n' system only-ws > "$NIX_MOCK_NAMES"
+              t3c="$work/t3c"; mkdir -p "$t3c"
+              alice init --flake git+ssh://example.com/x.git --target "$t3c"
+              grep -F 'workspaceConfigurations.''${builtins.currentSystem}."only-ws"' "$t3c/.alice/workspace.nix"
+
               # Multiple workspaces without --name: error listing the names.
-              printf '%s\n' ws-a ws-b > "$NIX_MOCK_NAMES"
+              printf '%s\n' flat ws-a ws-b > "$NIX_MOCK_NAMES"
               t4="$work/t4"; mkdir -p "$t4"
               if alice init --flake git+ssh://example.com/x.git --target "$t4" 2>err.txt; then
                 echo "FAIL: multiple workspaces without --name should fail"
