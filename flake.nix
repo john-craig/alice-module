@@ -927,6 +927,180 @@
               echo "PASS: downstream-workspace-evaluates verified"
               touch $out
             '';
+
+          # ------------------------------------------------------------------
+          # alice-init-from-flake-creates-file
+          #
+          # `alice init --flake <ref> --name <name>` must generate a
+          # workspace.nix that live-re-exports the named workspace from the
+          # flake's workspaceConfigurations output.
+          #
+          # Checks run in a sandbox without a Nix daemon, so the CLI's
+          # validation evaluation is served by a mocked `nix`. The mock is
+          # injected via callPackage (writeShellApplication prepends
+          # runtimeInputs to PATH, so a PATH shadow would lose to the real
+          # nix); it logs its arguments and prints the workspace names the
+          # test currently wants the flake to expose.
+          # ------------------------------------------------------------------
+          alice-init-from-flake-creates-file =
+            let
+              mockNix = pkgs.writeShellScriptBin "nix" ''
+                printf '%s\n' "$*" >> "$NIX_MOCK_LOG"
+                cat "$NIX_MOCK_NAMES"
+              '';
+
+              aliceWithMockNix = pkgs.callPackage ./packages/alice {
+                pkgs = pkgs // { nix = mockNix; };
+                workspacesModule = ./modules/workspaces.nix;
+              };
+            in
+            pkgs.runCommand "alice-init-from-flake-creates-file" {
+              nativeBuildInputs = [ aliceWithMockNix ];
+            } ''
+              set -eu
+              work=$(mktemp -d)
+              export NIX_MOCK_LOG="$work/mock-nix.log"
+              export NIX_MOCK_NAMES="$work/names"
+
+              # Explicit --name: the file re-exports that workspace from the
+              # verbatim URI reference.
+              printf '%s\n' sample-workspace extended-workspace > "$NIX_MOCK_NAMES"
+              t1="$work/t1"; mkdir -p "$t1"
+              alice init --flake git+ssh://git@github.ibm.com/alice-workspaces/some-flake.git --name sample-workspace --target "$t1"
+              dest="$t1/.alice/workspace.nix"
+              grep -F 'builtins.getFlake "git+ssh://git@github.ibm.com/alice-workspaces/some-flake.git"' "$dest"
+              grep -F 'workspaceConfigurations."sample-workspace"' "$dest"
+              grep -F 'wsCfg.configBlock // { extraModules = wsCfg.extraModules; }' "$dest"
+
+              # Local directory refs are normalized to absolute path: refs.
+              t2="$work/t2"; mkdir -p "$t2"
+              alice init --flake . --name sample-workspace --target "$t2"
+              grep -F 'builtins.getFlake "path:' "$t2/.alice/workspace.nix"
+
+              # A flake exposing exactly one workspace is selected without --name.
+              printf '%s\n' only-ws > "$NIX_MOCK_NAMES"
+              t3="$work/t3"; mkdir -p "$t3"
+              alice init --flake git+ssh://example.com/x.git --target "$t3"
+              grep -F 'workspaceConfigurations."only-ws"' "$t3/.alice/workspace.nix"
+
+              # Multiple workspaces without --name: error listing the names.
+              printf '%s\n' ws-a ws-b > "$NIX_MOCK_NAMES"
+              t4="$work/t4"; mkdir -p "$t4"
+              if alice init --flake git+ssh://example.com/x.git --target "$t4" 2>err.txt; then
+                echo "FAIL: multiple workspaces without --name should fail"
+                exit 1
+              fi
+              grep -q 'ws-a' err.txt
+              grep -q 'ws-b' err.txt
+              if [ -f "$t4/.alice/workspace.nix" ]; then
+                echo "FAIL: no file should be written when the name is ambiguous"
+                exit 1
+              fi
+
+              # Unknown --name: error listing the available names.
+              if alice init --flake git+ssh://example.com/x.git --name nope --target "$t4" 2>err.txt; then
+                echo "FAIL: unknown workspace name should fail"
+                exit 1
+              fi
+              grep -q 'ws-a' err.txt
+              if [ -f "$t4/.alice/workspace.nix" ]; then
+                echo "FAIL: no file should be written for an unknown name"
+                exit 1
+              fi
+
+              # --name without --flake is a usage error.
+              if alice init --name orphan --target "$t4" 2>err.txt; then
+                echo "FAIL: --name without --flake should fail"
+                exit 1
+              fi
+
+              # The validation evaluation actually ran through the mock.
+              grep -q 'getFlake' "$NIX_MOCK_LOG"
+
+              echo "PASS: alice-init-from-flake-creates-file verified"
+              touch $out
+            '';
+
+          # ------------------------------------------------------------------
+          # alice-init-from-flake-reexport-evaluates
+          #
+          # Validates the re-export shape written by `alice init --flake`:
+          # a workspace module whose workspaces."<name>" entry is
+          #   wsCfg.configBlock // { extraModules = wsCfg.extraModules; }
+          # must evaluate through the regular engine entry points to a
+          # workspace identical to the source. sample-workspace declares an
+          # inline extra module (git-tools), so dropping extraModules in the
+          # re-export must change the result and fail this check.
+          #
+          # Paths are baked in as store paths (no builtins.getFlake, no
+          # network) — the same approach as downstream-workspace-evaluates.
+          # ------------------------------------------------------------------
+          alice-init-from-flake-reexport-evaluates =
+            let
+              engine = import ./modules/workspaces.nix {
+                inherit pkgs;
+                flakeRoot = self;
+              };
+
+              # A workspace module of exactly the shape `alice init --flake`
+              # generates. Paths reference the flake source tree (not single
+              # copied files) so the sample module's relative imports
+              # (../modules/git-tools.nix) resolve inside the tree.
+              reexportModule = pkgs.writeText "reexport-workspace.nix" ''
+                { pkgs, utils, ... }:
+                let
+                  engine = import ${self + "/modules/workspaces.nix"} {
+                    inherit pkgs;
+                    flakeRoot = ${self};
+                  };
+                  wsCfg = engine.mkWorkspaceConfig "sample-workspace"
+                    ${self + "/examples/sample-workspace/default.nix"}
+                    {};
+                in {
+                  workspaces."sample-workspace" =
+                    wsCfg.configBlock // { extraModules = wsCfg.extraModules; };
+                }
+              '';
+
+              reexported = engine.mkWorkspaceConfig "sample-workspace" reexportModule {};
+              source     = engine.mkWorkspaceConfig "sample-workspace"
+                             ./examples/sample-workspace/default.nix {};
+
+              # Identical workspaces produce identical print derivations —
+              # compare their store paths.
+              reexportedPrint = builtins.toString (reexported.print pkgs);
+              sourcePrint     = builtins.toString (source.print pkgs);
+            in
+            pkgs.runCommand "alice-init-from-flake-reexport-evaluates" {
+              nativeBuildInputs = [ (reexported.provision pkgs) ];
+            } ''
+              set -eu
+
+              # wsCfg.extraModules is exposed and carries the inline module.
+              if [ "${builtins.toString (builtins.length source.extraModules)}" -lt 1 ]; then
+                echo "FAIL: wsCfg.extraModules should expose the sample's inline module"
+                exit 1
+              fi
+
+              # The re-export evaluates to the identical workspace.
+              if [ "${reexportedPrint}" != "${sourcePrint}" ]; then
+                echo "FAIL: re-exported workspace differs from the source workspace"
+                echo "  re-exported print: ${reexportedPrint}"
+                echo "  source print:      ${sourcePrint}"
+                exit 1
+              fi
+
+              # And it provisions a real target directory.
+              target=$(mktemp -d)
+              workspace-sample-workspace "$target"
+              if [ ! -f "$target/README.md" ]; then
+                echo "FAIL: provisioning did not create README.md"
+                exit 1
+              fi
+
+              echo "PASS: alice-init-from-flake-reexport-evaluates verified"
+              touch $out
+            '';
         }
       );
 

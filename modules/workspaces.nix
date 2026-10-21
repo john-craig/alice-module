@@ -1021,6 +1021,13 @@ let
       # mkWorkspaceConfig import the result under a new name.
       inherit configBlock;
 
+      # The effective extra-modules list (inline + call-time) used for this
+      # workspace's evaluation. Re-export it alongside configBlock for a
+      # faithful recreation under a new name:
+      #   workspaces."<name>" =
+      #     wsCfg.configBlock // { extraModules = wsCfg.extraModules; };
+      inherit extraModules;
+
       # The fully-evaluated workspace options attrset.
       config = cfg;
 

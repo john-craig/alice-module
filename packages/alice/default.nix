@@ -113,6 +113,13 @@ pkgs.writeShellApplication {
     Options for init:
       -t, --target  <dir>    Directory to initialise (defaults to current directory).
       -f, --force            Overwrite an existing .alice/workspace.nix.
+           --flake <ref>      Recreate a workspace published by a flake instead of
+                              writing the starter template. <ref> is a flake URI
+                              (git+ssh://…, github:…) or a local flake directory;
+                              the flake must expose the workspace as a
+                              workspaceConfigurations.<name> output.
+      -n, --name <name>      Workspace to recreate (only valid with --flake).
+                             Optional when the flake exposes exactly one workspace.
       -h, --help             Show this help message.
 
     Options for switch:
@@ -132,6 +139,7 @@ pkgs.writeShellApplication {
     Examples:
       alice init
       alice init --target ~/projects/my-project
+      alice init --flake git+ssh://git@github.ibm.com/alice-workspaces/my-flake.git --name my-ws
       alice switch
       alice switch --file ./workspace.nix --target .
       alice switch -f ~/projects/my-ws/workspace.nix -t ~/projects/my-ws
@@ -143,20 +151,164 @@ pkgs.writeShellApplication {
     }
 
     # ---------------------------------------------------------------------------
+    # init_from_flake — generate .alice/workspace.nix as a live re-export of a
+    # workspace published by a flake (implements `alice init --flake`).
+    #
+    # The flake must expose the workspace as workspaceConfigurations.<name>
+    # (a wsCfg object built with mkWorkspaceConfig). The generated file
+    # re-exports wsCfg.configBlock together with wsCfg.extraModules, so
+    # `alice switch` re-evaluates the upstream workspace on every run.
+    # ---------------------------------------------------------------------------
+
+    # Escape a string for embedding inside a Nix double-quoted string literal.
+    nix_escape_string() {
+      printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+    }
+
+    # Normalize a --flake reference: values without a URI scheme are local
+    # flake directories, resolved to absolute path: references; URI-style
+    # references pass through verbatim.
+    normalize_flake_ref() {
+      local ref="$1"
+      if [[ "$ref" =~ ^[A-Za-z][A-Za-z0-9+.-]*: ]]; then
+        printf '%s' "$ref"
+      else
+        printf 'path:%s' "$(realpath "$ref")"
+      fi
+    }
+
+    init_from_flake() {
+      local raw_ref="$1"
+      local requested_name="$2"
+      local dest="$3"
+
+      local ref ref_escaped
+      ref="$(normalize_flake_ref "$raw_ref")"
+      ref_escaped="$(nix_escape_string "$ref")"
+
+      echo "alice: looking up workspaces in ''${ref} ..."
+
+      # List the workspaces the flake publishes (newline-separated). A flake
+      # without a workspaceConfigurations output yields an empty list.
+      local names
+      if ! names="$(nix eval --impure --raw --expr \
+          "builtins.concatStringsSep \"\\n\" (builtins.attrNames ((builtins.getFlake \"''${ref_escaped}\").workspaceConfigurations or {}))" 2>/dev/null)"; then
+        echo "alice init: could not evaluate flake reference: ''${raw_ref}" >&2
+        echo "  Check the reference, and that the nix-command and flakes" >&2
+        echo "  experimental features are enabled." >&2
+        exit 1
+      fi
+
+      local -a available=()
+      local line
+      while IFS= read -r line; do
+        if [ -n "$line" ]; then
+          available+=("$line")
+        fi
+      done <<< "$names"
+
+      if [ "''${#available[@]}" -eq 0 ]; then
+        echo "alice init: flake ''${ref} does not expose any workspaces under a" >&2
+        echo "  workspaceConfigurations output." >&2
+        echo "  For a workspace to be recreatable with 'alice init --flake', the" >&2
+        echo "  publishing flake must expose it as workspaceConfigurations.<name>," >&2
+        echo "  built with alice-module's mkWorkspaceConfig." >&2
+        exit 1
+      fi
+
+      # Resolve the workspace name: explicit --name, single-workspace default,
+      # or an error listing the choices.
+      local name="$requested_name"
+      if [ -z "$name" ]; then
+        if [ "''${#available[@]}" -eq 1 ]; then
+          name="''${available[0]}"
+          echo "alice: flake exposes a single workspace: ''${name}"
+        else
+          echo "alice init: flake ''${ref} exposes multiple workspaces — pass --name to select one:" >&2
+          printf '  %s\n' "''${available[@]}" >&2
+          exit 1
+        fi
+      else
+        local found=0
+        for line in "''${available[@]}"; do
+          if [ "$line" = "$name" ]; then
+            found=1
+            break
+          fi
+        done
+        if [ "$found" -eq 0 ]; then
+          echo "alice init: workspace ''${name} not found in flake ''${ref}." >&2
+          echo "  Available workspaces:" >&2
+          printf '  %s\n' "''${available[@]}" >&2
+          exit 1
+        fi
+      fi
+
+      local name_escaped
+      name_escaped="$(nix_escape_string "$name")"
+
+      cat > "$dest" <<WORKSPACE_NIX_FROM_FLAKE
+    # .alice/workspace.nix
+    #
+    # Recreation of the "''${name_escaped}" workspace, re-exported from:
+    #   ''${ref}
+    #
+    # This file re-exports the workspace published by the flake above via
+    # builtins.getFlake: 'alice switch' re-evaluates the upstream workspace
+    # on every run, so this workspace stays in sync with the flake.  Fetching
+    # remote flake references requires network (and, for git+ssh, SSH key)
+    # access at switch time.
+    #
+    # To customize the workspace locally, override the re-exported
+    # configuration instead of editing it in place — see the commented
+    # example at the bottom.
+
+    { pkgs, utils, ... }:
+
+    let
+      sourceFlake = builtins.getFlake "''${ref_escaped}";
+      wsCfg = sourceFlake.workspaceConfigurations."''${name_escaped}";
+    in
+    {
+      workspaces."''${name_escaped}" =
+        wsCfg.configBlock // { extraModules = wsCfg.extraModules; };
+
+      # Local customization example — uncomment and edit:
+      #
+      # workspaces."''${name_escaped}" = let
+      #   customized = wsCfg.override (cfg: cfg // {
+      #     workspace.file."LOCAL.md".text = "# Added locally";
+      #   });
+      # in customized.configBlock // { extraModules = customized.extraModules; };
+    }
+    WORKSPACE_NIX_FROM_FLAKE
+    }
+
+    # ---------------------------------------------------------------------------
     # cmd_init — implement `alice init`
     # ---------------------------------------------------------------------------
     cmd_init() {
       local target_dir="."
       local force=0
+      local flake_ref=""
+      local ws_name=""
 
       while [ "$#" -gt 0 ]; do
         case "$1" in
           -t|--target) target_dir="$2"; shift 2 ;;
           -f|--force)  force=1;         shift   ;;
+          -n|--name)   ws_name="$2";    shift 2 ;;
+          --flake)     flake_ref="$2";  shift 2 ;;
           -h|--help)   usage; exit 0 ;;
           *) echo "alice init: unknown option: $1" >&2; usage >&2; exit 1 ;;
         esac
       done
+
+      if [ -n "$ws_name" ] && [ -z "$flake_ref" ]; then
+        echo "alice init: --name is only valid together with --flake" >&2
+        usage >&2
+        exit 1
+      fi
 
       if [ ! -d "$target_dir" ]; then
         echo "alice init: target directory does not exist: $target_dir" >&2
@@ -173,7 +325,10 @@ pkgs.writeShellApplication {
 
       mkdir -p "$(dirname "$dest")"
 
-      cat > "$dest" <<'WORKSPACE_NIX'
+      if [ -n "$flake_ref" ]; then
+        init_from_flake "$flake_ref" "$ws_name" "$dest"
+      else
+        cat > "$dest" <<'WORKSPACE_NIX'
     # .alice/workspace.nix
     #
     # Alice workspace configuration for this repository.
@@ -383,6 +538,7 @@ pkgs.writeShellApplication {
     # }
     # ---------------------------------------------------------------------------
     WORKSPACE_NIX
+      fi
 
       echo "alice: created $dest"
     }

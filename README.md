@@ -74,6 +74,9 @@ The fastest path.  No downstream flake required.
 alice init
 ```
 
+To start from a workspace published by another flake instead of the starter
+template, see [Recreating a workspace from a flake](#recreating-a-workspace-from-a-flake).
+
 Or, if running directly from this flake without installing:
 
 ```bash
@@ -104,9 +107,48 @@ alice switch \
 
 | Flag | Short | Description |
 |---|---|---|
+| `--flake <ref>` | | Recreate a workspace published by a flake instead of writing the starter template (see below). |
+| `--name <name>` | `-n` | Workspace to recreate (only valid with `--flake`). Optional when the flake exposes exactly one workspace. |
 | `--target <dir>` | `-t` | Directory to initialise. Defaults to `.`. |
 | `--force` | `-f` | Overwrite an existing `.alice/workspace.nix`. |
 | `--help` | `-h` | Show usage. |
+
+#### Recreating a workspace from a flake
+
+A flake that publishes workspaces can be used as the starting point for a
+project instead of the starter template:
+
+```bash
+alice init --flake git+ssh://git@github.ibm.com/alice-workspaces/my-flake.git --name my-ws
+```
+
+The generated `.alice/workspace.nix` is a **live re-export**: it pulls the
+named workspace from the flake's `workspaceConfigurations` output via
+`builtins.getFlake`, so every `alice switch` re-evaluates the upstream
+workspace and the local project stays in sync with the flake. (Fetching
+remote references needs network — and, for `git+ssh`, SSH key — access at
+switch time.) A local flake directory works too and is embedded as an
+absolute `path:` reference:
+
+```bash
+alice init --flake ~/src/my-flake --name my-ws
+```
+
+The flake must expose the workspace as a `workspaceConfigurations.<name>`
+output, built with `mkWorkspaceConfig`:
+
+```nix
+# in the publishing flake's outputs
+workspaceConfigurations.my-ws =
+  alice-module.lib.mkWorkspaceConfigIn pkgs self "my-ws" ./workspaces/my-ws/default.nix {};
+```
+
+When `--name` is omitted and the flake exposes exactly one workspace, that
+workspace is selected automatically; with several workspaces the command
+lists them and asks for `--name`. To customize a recreated workspace
+locally, use the commented `wsCfg.override` example in the generated file —
+it overrides the re-exported configuration without losing the upstream
+link.
 
 ### `alice switch` options
 

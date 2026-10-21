@@ -1,0 +1,19 @@
+## 1. Engine: wsCfg.extraModules
+
+- [x] 1.1 In `modules/workspaces.nix` `buildWorkspaceConfig`, add `extraModules = extraModules;` to the returned wsCfg attrset (with a one-line comment mirroring the existing attribute comments). Verify with `nix eval` that `workspaceConfigurations.sample-workspace.extraModules` evaluates (empty list for the sample; non-empty for `extended-workspace`), and that `nix flake check` still passes on the existing checks.
+
+## 2. CLI: alice init --flake / --name
+
+- [x] 2.1 Extend `cmd_init` flag parsing with `--flake <ref>` (long-only) and `--name <name>` / `-n`, update the init usage text, and make `--name` without `--flake` a usage error. Verify `alice init --help` renders the new flags and `alice init --name x` exits non-zero.
+- [x] 2.2 Add the `nix_escape_string` helper (escape `\` and `"`), `--flake` ref normalization (URI-scheme detection → `realpath` + `path:` prefix), and the validation eval (`nix eval --impure --raw` over `attrNames ((getFlake ref).workspaceConfigurations or {})`). Verify by running against the local flake (`--flake .`): names list `extended-workspace`/`sample-workspace`; a bogus ref or a flake without the output errors with the convention message; unknown `--name` errors listing available names.
+- [x] 2.3 Implement name resolution (explicit name, single-workspace default, ambiguous error listing names) and the from-flake file writer: unquoted heredoc interpolating the escaped ref/name, re-exporting `wsCfg.configBlock // { extraModules = wsCfg.extraModules; }` under `workspaces."<name>"`, with the header comment (live-link semantics, network note) and the commented-out `wsCfg.override` customization example. Keep the existing-file `--force` refusal ahead of validation and the plain-`alice init` template byte-identical. Verify: `alice init --flake . --name sample-workspace --target $TMP` produces a file that `alice switch` provisions (run against a temp dir and spot-check a known sample-workspace artifact).
+
+## 3. Flake checks
+
+- [x] 3.1 Add `alice-init-from-flake-creates-file` to `flake.nix` checks: build a test CLI via `callPackage ./packages/alice { pkgs = pkgs // { nix = mockNix; }; }` (mockNix = `writeShellScriptBin "nix"` logging args and printing the fixed name list), then assert: `--name` run generates a file containing `builtins.getFlake`, `workspaceConfigurations."<name>"`, `configBlock`, and `extraModules`; the no-`--name` run with a single-name mock picks that name; unknown `--name` and ambiguous-no-name runs exit non-zero with the names listed on stderr. Verify with `nix build .#checks.<system>.alice-init-from-flake-creates-file` (or `nix flake check`).
+- [x] 3.2 Add `alice-init-from-flake-reexport-evaluates` to `flake.nix` checks: inline `writeText` module of the generated shape (engine import, flake root, and sample-workspace module path baked in; no `getFlake`), evaluate it via `mkWorkspaceConfig`, provision both the re-exported and the direct sample-workspace to temp dirs, and `diff -r` the trees. Verify the check passes and fails if the re-export drops `extraModules` (spot-check by temporarily removing it locally).
+
+## 4. Documentation and validation
+
+- [x] 4.1 Update README: `alice init` flag table (`--flake`, `--name/-n`), a "Recreating a workspace from a flake" subsection (live re-export semantics, `workspaceConfigurations` publisher convention with a `lib.mkWorkspaceConfig` example, network/SSH note, customization via the override example), and mention workspace recreation in the Quick start. Verify docs match the implemented flags and generated file.
+- [x] 4.2 Run `bash -n`-equivalent shell validation for the CLI (e.g. `nix build .#alice` and `alice --help`), `nix flake check` in full, and `openspec validate alice-init-from-flake --strict`; fix any reported issues.
