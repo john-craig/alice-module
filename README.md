@@ -21,8 +21,10 @@ bash alice-module/install.sh
 ```
 
 The script is idempotent — re-running it after a successful install is safe
-(completed steps are detected and skipped). It asks for manager approval
-before installing Nix. To remove alice and Nix again, run
+(completed steps are detected and skipped). Each step that modifies your
+system (WSL setup, Nix install, experimental-features config, alice
+install) asks for confirmation before it runs; pass `-y`/`--yes` to
+auto-accept these prompts. To remove alice and Nix again, run
 `bash alice-module/install.sh --uninstall`.
 
 Platform notes:

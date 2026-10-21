@@ -18,15 +18,18 @@
 # -----
 #   git clone git@github.ibm.com:alice-workspaces/alice-module.git
 #   bash alice-module/install.sh
-#   bash alice-module/install.sh --yes         # skip the install-path confirmation
-#                                 # prompts (manager approval, WSL setup)
+#   bash alice-module/install.sh -y            # auto-accept the per-step
+#                                 # confirmation prompts (WSL setup, Nix
+#                                 # install, alice install)
 #   bash alice-module/install.sh --uninstall   # remove alice and Nix from the system
 #   bash alice-module/install.sh --uninstall --uninstall-wsl
 #                                 # also unregister the Ubuntu WSL distribution
 #                                 # (Windows only; deletes the whole distro)
 #
-# The uninstall confirmation prompts are always interactive; --yes never
-# skips them.
+# Every installation step that modifies the system (WSL setup, Nix install,
+# experimental-features config, alice install) asks for confirmation before
+# it runs; -y/--yes auto-accepts these prompts. The uninstall confirmation
+# prompts are always interactive; --yes never skips them.
 #
 # The script is idempotent: re-running it after a successful install is safe.
 
@@ -61,10 +64,42 @@ else
   FLAKE_REF="$FLAKE_REF_REMOTE"
 fi
 
-# Non-interactive mode (--yes): assume "yes" at the install-path confirmation
-# prompts (manager approval, WSL setup). The uninstall prompts are never
-# skipped — silent uninstalls must stay impossible.
+# Non-interactive mode (-y/--yes): auto-accept the per-step confirmation
+# prompts for every installation step that modifies the system (WSL setup,
+# Nix install, experimental-features config, alice install). The uninstall
+# prompts are never skipped — silent uninstalls must stay impossible.
 ASSUME_YES=0
+
+# ---------------------------------------------------------------------------
+# Per-step confirmation prompt
+#
+# confirm_step <label> <description>
+#
+# Ask the user to confirm an installation step that modifies the system.
+# <label> is a short gerund phrase naming the step ("installing Nix on
+# Linux"); it is used in the --yes log line and the cancellation error.
+# <description> is the full text printed above the "Proceed?" prompt,
+# explaining what the step will do. Auto-accepted with -y/--yes.
+# ---------------------------------------------------------------------------
+confirm_step() {
+  if [ "$ASSUME_YES" -eq 1 ]; then
+    info "Auto-accepted with --yes: ${1}."
+    return 0
+  fi
+
+  printf "\n"
+  printf "%s\n" "$2"
+  printf "\n"
+  printf "Proceed? [y/N] "
+
+  local answer
+  read -r answer </dev/tty
+  case "$answer" in
+    [yY]|[yY][eE][sS]) ;;
+    *) die "Installation cancelled before ${1}. Re-run the script to try again — completed steps are skipped." ;;
+  esac
+  printf "\n"
+}
 
 # ---------------------------------------------------------------------------
 # OS detection
@@ -135,16 +170,25 @@ install_nix_linux() {
   fi
 
   if nix_is_multiuser; then
-    info "Existing multi-user Nix installation detected. Installing Nix (multi-user) on Linux …"
     if [ "$(id -u)" -ne 0 ] && ! command -v sudo >/dev/null 2>&1; then
       die "sudo is required for multi-user Nix installation but was not found."
     fi
+    confirm_step "installing Nix (multi-user) on Linux" \
+      "An existing multi-user Nix installation was detected.
+This will install Nix (https://nixos.org), an open source package manager,
+in multi-user mode: it creates /nix, a nixbld group with build users, and
+a systemd nix-daemon service (sudo is required)."
+    info "Installing Nix (multi-user) on Linux …"
     curl --proto '=https' --tlsv1.2 -L https://nixos.org/nix/install | sh -s -- --daemon
     # shellcheck disable=SC1091
     if [ -f /etc/profile.d/nix.sh ]; then
       . /etc/profile.d/nix.sh
     fi
   else
+    confirm_step "installing Nix (single-user) on Linux" \
+      "This will install Nix (https://nixos.org), an open source package
+manager, in single-user mode: it creates /nix and ~/.nix-profile for the
+current user."
     info "Installing Nix (single-user) on Linux …"
     curl --proto '=https' --tlsv1.2 -L https://nixos.org/nix/install | sh -s -- --no-daemon
     # shellcheck disable=SC1091
@@ -223,27 +267,6 @@ Re-run this script to try again."
   fi
 }
 
-# Confirm that WSL 2 + Ubuntu may be installed (an administrator prompt
-# will appear).
-confirm_wsl_setup() {
-  if [ "$ASSUME_YES" -eq 1 ]; then
-    info "WSL setup approval assumed (--yes)."
-    return 0
-  fi
-  printf "\n"
-  printf "This will enable WSL 2 and install the Ubuntu distribution on your\n"
-  printf "system. An administrator (UAC) prompt will appear to approve it.\n"
-  printf "\n"
-  printf "Proceed? [y/N] "
-  local answer
-  read -r answer </dev/tty
-  case "$answer" in
-    [yY]|[yY][eE][sS]) ;;
-    *) die "WSL setup cancelled. No changes were made." ;;
-  esac
-  printf "\n"
-}
-
 # Notice printed after WSL or the Ubuntu distribution has been installed:
 # a restart may be required, Ubuntu must be launched once to create the
 # Linux user, and the script must be re-run to continue.
@@ -280,7 +303,9 @@ install_wsl_ubuntu() {
     info "WSL is already installed."
   else
     warn "WSL is not installed on this system."
-    confirm_wsl_setup
+    confirm_step "setting up WSL 2 with the $WSL_DISTRO distribution" \
+      "This will enable WSL 2 and install the $WSL_DISTRO distribution on
+your system. An administrator (UAC) prompt will appear to approve it."
     install_wsl_elevated
     print_wsl_restart_notice
     exit 0
@@ -289,6 +314,9 @@ install_wsl_ubuntu() {
   # WSL is installed — make sure the Ubuntu distribution exists and runs.
   if ! wsl_sh_ok true; then
     info "The $WSL_DISTRO WSL distribution is not installed."
+    confirm_step "installing the $WSL_DISTRO WSL distribution" \
+      "This will install the $WSL_DISTRO distribution for WSL. An
+administrator (UAC) prompt may appear to approve it."
     info "Installing the $WSL_DISTRO distribution …"
     if ! MSYS_NO_PATHCONV=1 wsl.exe --install -d "$WSL_DISTRO"; then
       warn "Distribution install failed — retrying elevated …"
@@ -316,6 +344,11 @@ Open the Ubuntu shell and install it, then re-run this script:\n\
   sudo apt-get install -y curl"
   fi
 
+  confirm_step "installing Nix (single-user) inside $WSL_DISTRO" \
+    "This will install Nix (https://nixos.org), an open source package
+manager, in single-user mode inside the $WSL_DISTRO WSL distribution: it
+creates /nix and ~/.nix-profile for the WSL user."
+
   info "Installing Nix (single-user) inside $WSL_DISTRO …"
   if ! wsl_sh "curl --proto '=https' --tlsv1.2 -L https://nixos.org/nix/install | sh -s -- --no-daemon"; then
     die "The Nix installer failed inside $WSL_DISTRO. See the output above."
@@ -340,6 +373,11 @@ ensure_flakes_enabled_wsl() {
     info "Experimental features already configured inside $WSL_DISTRO."
     return
   fi
+
+  confirm_step "enabling the Nix experimental features inside $WSL_DISTRO" \
+    "This will set 'experimental-features = nix-command flakes' in the Nix
+configuration (~/.config/nix/nix.conf) of the $WSL_DISTRO WSL
+distribution. These features are required to install alice from a flake."
 
   info "Enabling Nix experimental features: nix-command flakes (inside $WSL_DISTRO) …"
   wsl_sh "mkdir -p ~/.config/nix; if [ -f ~/.config/nix/nix.conf ] && grep -q experimental-features ~/.config/nix/nix.conf; then sed -i 's/^experimental-features\s*=.*/experimental-features = nix-command flakes/' ~/.config/nix/nix.conf; else echo experimental-features = nix-command flakes >> ~/.config/nix/nix.conf; fi"
@@ -369,6 +407,11 @@ install_alice_windows() {
     info "alice is already available — nothing to do."
     return 0
   fi
+
+  confirm_step "installing alice into the Nix profile inside $WSL_DISTRO" \
+    "This will install the alice CLI into the user Nix profile inside the
+$WSL_DISTRO WSL distribution, from the flake reference
+${FLAKE_REF_REMOTE}#alice (an existing installation is upgraded in place)."
 
   # `wsl.exe -- sh -c` runs a non-login, non-interactive shell that does not
   # source ~/.profile (where the single-user Nix installer registers PATH),
@@ -576,6 +619,12 @@ install_nix_macos() {
     die "curl is required but not found."
   fi
 
+  confirm_step "installing Nix (multi-user) on macOS" \
+    "This will install Nix (https://nixos.org), an open source package
+manager, in multi-user mode: it creates a dedicated 'Nix Store' APFS
+volume mounted at /nix, Nix build users, and a background daemon. The
+installer will ask for your password (sudo)."
+
   info "Installing Nix (multi-user) on macOS …"
   curl --proto '=https' --tlsv1.2 -L https://nixos.org/nix/install | sh
 
@@ -612,6 +661,12 @@ ensure_flakes_enabled() {
       return
     fi
   done
+
+  confirm_step "enabling the Nix experimental features (nix-command, flakes)" \
+    "This will set 'experimental-features = nix-command flakes' in your Nix
+configuration (~/.config/nix/nix.conf, or /etc/nix/nix.conf for
+multi-user installations) and restart the Nix daemon if it is running.
+These features are required to install alice from a flake."
 
   info "Enabling Nix experimental features: nix-command flakes …"
 
@@ -719,6 +774,11 @@ install_alice() {
     info "alice is already available — nothing to do."
     return 0
   fi
+
+  confirm_step "installing alice into the user Nix profile" \
+    "This will install the alice CLI into your user Nix profile from the
+flake reference ${FLAKE_REF}#alice (an existing installation is upgraded
+in place)."
 
   # `nix profile add` is idempotent for the same flake output:
   # re-running it when the package is already present upgrades to the latest
@@ -960,8 +1020,8 @@ main() {
     case "$arg" in
       --uninstall)     do_uninstall=1 ;;
       --uninstall-wsl) do_uninstall_wsl=1 ;;
-      --yes)           ASSUME_YES=1 ;;
-      *) die "Unknown argument: $arg\nUsage: $0 [--uninstall] [--uninstall-wsl] [--yes]" ;;
+      -y|--yes)        ASSUME_YES=1 ;;
+      *) die "Unknown argument: $arg\nUsage: $0 [--uninstall] [--uninstall-wsl] [-y|--yes]" ;;
     esac
   done
 
@@ -969,7 +1029,7 @@ main() {
   # affirmatively; it makes no sense without --uninstall.
   if [ "$do_uninstall_wsl" -eq 1 ] && [ "$do_uninstall" -ne 1 ]; then
     die "--uninstall-wsl is only valid together with --uninstall.\n\
-Usage: $0 [--uninstall] [--uninstall-wsl] [--yes]"
+Usage: $0 [--uninstall] [--uninstall-wsl] [-y|--yes]"
   fi
 
   local os
@@ -999,8 +1059,6 @@ where the Ubuntu WSL distribution is unregistered from the Windows side."
     return
   fi
 
-  confirm_approval
-
   case "$os" in
     linux|wsl)
       install_nix_linux
@@ -1021,32 +1079,6 @@ where the Ubuntu WSL distribution is unregistered from the Windows side."
   ensure_flakes_enabled
   install_alice
   print_next_steps
-}
-
-confirm_approval() {
-  if [ "$ASSUME_YES" -eq 1 ]; then
-    info "Manager approval assumed (--yes)."
-    return 0
-  fi
-  printf "${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}\n"
-  printf "${BOLD}  Important: Open Source Software Notice${RESET}\n"
-  printf "${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}\n"
-  printf "\n"
-  printf "This installer will install Nix (https://nixos.org), an open source\n"
-  printf "package manager, onto your system.\n"
-  printf "\n"
-  printf "Installing open source software may require prior approval from your\n"
-  printf "manager depending on your organization's policies.\n"
-  printf "\n"
-  printf "Have you obtained approval from your manager to install Nix? [y/N] "
-
-  local answer
-  read -r answer </dev/tty
-  case "$answer" in
-    [yY]|[yY][eE][sS]) ;;
-    *) die "Installation cancelled. Please obtain manager approval before re-running this script." ;;
-  esac
-  printf "\n"
 }
 
 main "$@"

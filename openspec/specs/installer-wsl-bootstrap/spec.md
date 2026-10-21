@@ -24,12 +24,8 @@ On native Windows, the installer SHALL detect whether WSL is installed by invoki
 - **WHEN** `wsl.exe --status` fails
 - **THEN** the installer SHALL offer to install WSL2 and the Ubuntu distribution
 
-### Requirement: Approval and confirmation gates before WSL setup
-Before installing WSL on native Windows, the installer SHALL present the standard manager-approval prompt that gates all installs, and SHALL additionally confirm with the user that WSL2 and Ubuntu will be installed and that an administrator (UAC) prompt will appear.
-
-#### Scenario: manager approval declined
-- **WHEN** the user declines the manager-approval prompt on the Windows path
-- **THEN** the installer SHALL abort before any system modification
+### Requirement: WSL setup confirmation gate
+Before enabling WSL 2 on native Windows, the installer SHALL present the standard per-step confirmation prompt, describing that WSL 2 and the Ubuntu distribution will be installed and that an administrator (UAC) prompt will appear. Declining SHALL abort before any system modification. When WSL is already installed, no WSL setup confirmation SHALL be shown and the installer SHALL proceed to the next step.
 
 #### Scenario: WSL setup confirmation declined
 - **WHEN** WSL is absent and the user declines the WSL setup confirmation
@@ -38,6 +34,10 @@ Before installing WSL on native Windows, the installer SHALL present the standar
 #### Scenario: WSL setup confirmation accepted
 - **WHEN** WSL is absent and the user accepts the WSL setup confirmation
 - **THEN** the installer SHALL launch the elevated WSL installation
+
+#### Scenario: WSL already installed
+- **WHEN** WSL is already installed when the script runs from native Windows
+- **THEN** no WSL setup confirmation SHALL be shown and the installer SHALL proceed to the next step
 
 ### Requirement: Elevated WSL2 and Ubuntu installation
 When WSL is absent, the installer SHALL install WSL2 with the Ubuntu distribution via `wsl --install -d Ubuntu`, launched as an elevated process through `powershell.exe` (`Start-Process -Verb RunAs -Wait`) so that a UAC prompt is shown, and SHALL wait for the elevated process to finish.
