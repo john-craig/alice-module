@@ -1,53 +1,43 @@
-# .alice/workspace.nix — Alice workspace configuration for this repository
+# .alice/workspace.nix
 #
-# This file shows two ways to configure a workspace:
+# Alice workspace configuration for this repository.
 #
-# ── Option A: pull a shared workspace from nixpkgs-alice (recommended) ────────
+# Run `alice switch` from this directory to provision the workspace.
 #
-#   Use this when a named workspace already exists in nixpkgs-alice that
-#   matches your project's needs.  The workspace definition is fetched from
-#   the shared repo at a pinned revision so it is reproducible.
-#
-# ── Option B: define your own workspace inline ────────────────────────────────
-#
-#   Use this for project-specific configuration that does not belong in the
-#   shared nixpkgs-alice repo.
-#
-# ─────────────────────────────────────────────────────────────────────────────
+# The workspace registers the clinotes MCP server (project memory for coding
+# agents: note_learned / note_decision / recall_index / recall_detail) for
+# OpenCode sessions in this repo.  The server is built hermetically from
+# ../pkgs/clinotes.nix — the same definition the flake exposes as
+# packages.clinotes — and launched from its nix store path, so no
+# interpreter or package manager is needed on $PATH.
 
-{ pkgs, utils, ... }:
+{ pkgs, ... }:
 
 let
-  # ---------------------------------------------------------------------------
-  # Pin the nixpkgs-alice repository at a specific revision.
-  # Update `rev` whenever you want to pick up new shared workspace definitions.
-  # ---------------------------------------------------------------------------
-  nixpkgs-alice = builtins.fetchGit {
-    url = "ssh://git@github.ibm.com/alice-workspaces/nixpkgs-alice.git";
-    ref = "main";
+  # Hermetic clinotes build, shared with the flake outputs (flake.nix).
+  clinotes = import ../pkgs/clinotes.nix { inherit pkgs; };
+
+  # OpenCode project configuration, generated into .opencode/opencode.json
+  # on every `alice switch`.  OpenCode merges it with the user's global
+  # config (project wins) and starts the server from the absolute nix
+  # store path below.  The provisioned file is derived state: the whole
+  # .opencode/ directory is git-ignored in this repository.
+  opencode-mcp-config = builtins.toJSON {
+    "$schema" = "https://opencode.ai/config.json";
+    mcp.clinotes = {
+      type = "local";
+      command = [ "${clinotes}/bin/clinotes-mcp" ];
+      # fastmcp's import is CPU-bound (~0.7s unloaded); under heavy system
+      # load it can exceed opencode's 30s default connect timeout and the
+      # server is then reported as "Request timed out".  Allow a generous
+      # connect window so load spikes do not fail the session startup.
+      timeout = 120000;
+      enabled = true;
+    };
   };
-
 in
-
-# ---------------------------------------------------------------------------
-# Option A — use the shared "blank" workspace from nixpkgs-alice
-#
-# Switch "blank" to any other workspace name defined in your nixpkgs-alice
-# repo to get that workspace's full set of skills, rules, and MCP servers.
-# ---------------------------------------------------------------------------
-(import "${nixpkgs-alice}/workspaces/blank/default.nix")
-  { inherit pkgs utils; workspaces = {}; }
-
-# ---------------------------------------------------------------------------
-# Option B — define your own workspace inline (comment out Option A above
-# and uncomment this block instead)
-# ---------------------------------------------------------------------------
-# {
-#   name = "alice-module-sample";
-#
-#   workspace.file."README-alice.txt".text = ''
-#     This workspace was provisioned by Alice.
-#   '';
-#
-#   workspace.packages = [ pkgs.git pkgs.curl ];
-# }
+{
+  workspaces."alice-module" = {
+    workspace.file.".opencode/opencode.json".text = opencode-mcp-config;
+  };
+}

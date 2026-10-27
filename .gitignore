@@ -3,3 +3,7 @@
 generated-workspace/
 result
 result-*
+.clinotes
+.direnv
+# Provisioned by `alice switch`; explicit so the switch stays idempotent:
+.opencode/opencode.json

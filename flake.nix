@@ -166,6 +166,14 @@
           };
 
           # ------------------------------------------------------------------
+          # clinotes — hermetic build of the clinotes MCP server (project
+          # memory for coding agents).  Registered for OpenCode sessions in
+          # this repository by .alice/workspace.nix; the definition is
+          # shared with the workspace in pkgs/clinotes.nix.
+          # ------------------------------------------------------------------
+          clinotes = import ./pkgs/clinotes.nix { inherit pkgs; };
+
+          # ------------------------------------------------------------------
           # Example workspace: sample-workspace
           # ------------------------------------------------------------------
           workspace-sample-workspace =
@@ -191,6 +199,31 @@
             sampleWsCfg.provision pkgs;
         }
       );
+
+      # -----------------------------------------------------------------------
+      # Dev shells — enter with `nix develop` or direnv (`use flake`, see
+      # .envrc).  Minimal by design: the repository's own tooling only.
+      # -----------------------------------------------------------------------
+      devShells = forEachSystem (system:
+        let
+          pkgs = import nixpkgs {
+            inherit system;
+            config.allowUnfree = true;
+          };
+        in
+        {
+          default = pkgs.mkShell {
+            name = "alice-module-dev";
+            packages = [
+              # The alice CLI — provision this repo's workspace with
+              # `alice switch` (reads .alice/workspace.nix).
+              self.packages.${system}.alice
+              # The clinotes MCP server + CLI registered for OpenCode
+              # sessions by .alice/workspace.nix (see pkgs/clinotes.nix).
+              self.packages.${system}.clinotes
+            ];
+          };
+        });
 
       checks = forEachSystem (system:
         let
@@ -1115,6 +1148,130 @@
               fi
 
               echo "PASS: alice-init-from-flake-reexport-evaluates verified"
+              touch $out
+            '';
+
+          # ------------------------------------------------------------------
+          # workspace-clinotes-wiring
+          #
+          # Validates this repository's own .alice/workspace.nix end to
+          # end: the engine must evaluate it, the clinotes registration
+          # must be an mcp.clinotes entry that is local + enabled, points
+          # at the hermetic /nix/store/.../bin/clinotes-mcp binary built
+          # by pkgs/clinotes.nix, and carries a connect timeout raised
+          # above opencode's 30s default — and provisioning a target
+          # directory must render .opencode/opencode.json carrying the
+          # same registration.
+          # ------------------------------------------------------------------
+          workspace-clinotes-wiring =
+            let
+              lib = pkgs.lib;
+
+              # The workspace module, imported exactly the way the engine
+              # imports it (mkWorkspaceConfig / alice switch): engine utils
+              # with flakeRoot resolved to the workspace file's directory.
+              workspaceMod = import ./.alice/workspace.nix {
+                inherit pkgs;
+                utils = {
+                  root = relPath: ./.alice + "/${relPath}";
+                  repo = repo: relPath: repo + "/${relPath}";
+                };
+                workspaces = {};
+              };
+              # The generated config embeds the clinotes store path, so its
+              # text carries a derivation-output context.  Strings parsed
+              # out of it by fromJSON inherit that context and Nix refuses
+              # to force them ("not allowed to refer to a store path"), so
+              # discard the context before parsing: the clinotes build
+              # dependency is established separately by expectedCommand.
+              configText =
+                builtins.unsafeDiscardStringContext
+                  workspaceMod.workspaces."alice-module".workspace.file.".opencode/opencode.json".text;
+              server = (builtins.fromJSON configText).mcp.clinotes;
+              commandList = server.command or [];
+              command = if commandList == [] then "" else builtins.head commandList;
+
+              # The registration the flake's own clinotes package must
+              # produce.  Spliced into the script by direct derivation
+              # interpolation; the JSON-parsed command is only compared in
+              # Nix (==), never interpolated — Nix rejects derivation
+              # attributes whose strings carry JSON-inherited store-path
+              # contexts.
+              expectedCommand = "${self.packages.${system}.clinotes}/bin/clinotes-mcp";
+
+              problems =
+                builtins.filter (p: p != null) [
+                  (if (server.type or null) == "local" then null
+                   else "mcp.clinotes.type is not \"local\"")
+                  (if (server.enabled or false) then null
+                   else "mcp.clinotes.enabled is not true")
+                  (if (server.timeout or 0) > 30000 then null
+                   else "mcp.clinotes.timeout does not exceed opencode's 30000 ms default")
+                  (if command == expectedCommand then null
+                   else "mcp.clinotes.command does not point at the packaged clinotes-mcp binary")
+                ];
+              problemsText = lib.concatStringsSep "; " problems;
+            in
+            pkgs.runCommand "workspace-clinotes-wiring" {
+              inherit problemsText;
+              nativeBuildInputs = [
+                (mkEngine {} "alice-module" ./.alice/workspace.nix)
+              ];
+            } ''
+              set -eu
+              fail() { echo "FAIL: workspace-clinotes-wiring: $1" >&2; exit 1; }
+
+              [ -z "$problemsText" ] || fail "clinotes registration problems: $problemsText"
+
+              # The packaged binary must exist — forces the
+              # pkgs/clinotes.nix build and proves hermeticity.
+              test -x "${expectedCommand}" || fail "packaged clinotes-mcp is not an executable"
+
+              # Provisioning a target directory must render
+              # .opencode/opencode.json with the registration intact.
+              target=$(mktemp -d)
+              workspace-alice-module "$target"
+              cfg="$target/.opencode/opencode.json"
+              [ -f "$cfg" ] || fail ".opencode/opencode.json was not provisioned"
+              grep -q '"clinotes"' "$cfg" || fail "no clinotes entry in the provisioned config"
+              grep -q '"timeout":'  "$cfg" || fail "no raised timeout in the provisioned config"
+              grep -qF "${expectedCommand}" "$cfg" \
+                || fail "no hermetic clinotes-mcp store path in the provisioned config"
+
+              echo "PASS: workspace-clinotes-wiring verified"
+              touch $out
+            '';
+
+          # ------------------------------------------------------------------
+          # mcp-clinotes-smoke
+          #
+          # Runtime proof for the packaged clinotes MCP server: spawn the
+          # hermetic clinotes-mcp binary, complete the stdio JSON-RPC
+          # initialize handshake, assert the four memory tools are
+          # advertised, record a decision via tools/call into an isolated
+          # CLINOTES_ROOT, and assert the .clinotes index and detail files
+          # materialize.  This exercises the clinotes CLI as well.  It also
+          # proves the server runs on the nixpkgs fastmcp it is built
+          # against: the locked nixos-25.11 ships fastmcp 2.12.5, whose
+          # only incompatibility with clinotes 0.1.1 is upstream's
+          # conservative `>=3.0` metadata bound (stripped in
+          # pkgs/clinotes.nix via pythonRemoveDeps).
+          # ------------------------------------------------------------------
+          mcp-clinotes-smoke = pkgs.runCommand "mcp-clinotes-smoke"
+            { nativeBuildInputs = [ pkgs.python3 ]; }
+            ''
+              ${self.packages.${system}.clinotes}/bin/clinotes --help > /dev/null
+              mkdir -p "$TMPDIR/clinotes-root"
+              ${pkgs.python3.interpreter} ${./checks/mcp_smoke.py} \
+                ${self.packages.${system}.clinotes}/bin/clinotes-mcp \
+                --env CLINOTES_ROOT="$TMPDIR/clinotes-root" \
+                --env SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt \
+                --expect-tool recall_index --expect-tool recall_detail \
+                --expect-tool note_decision --expect-tool note_learned \
+                --call-tool note_decision \
+                --call-args '{"title": "smoke decision", "why": "flake check probe"}' \
+                --expect-path "$TMPDIR/clinotes-root/INDEX.md" \
+                --expect-path "$TMPDIR/clinotes-root/detail/d1.md"
               touch $out
             '';
         }

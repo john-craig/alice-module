@@ -218,16 +218,24 @@ file declared in its configuration.
 ## Repository layout
 
 ```
-flake.nix                        Flake definition; exposes lib, packages, and apps
+flake.nix                        Flake definition; exposes lib, packages, checks, devShells, and apps
 modules/
   workspaces.nix                 Core mkWorkspace engine
 packages/
   alice/                         The alice CLI (alice init, alice switch)
   hello/                         Sample package (hello-world shell script)
+pkgs/
+  clinotes.nix                   Hermetic clinotes build (MCP memory server + CLI)
+checks/
+  mcp_smoke.py                   Stdio JSON-RPC smoke probe used by flake checks
 examples/
   sample-workspace/default.nix   Full example workspace (all fields demonstrated)
   sample-workspace/skills/       Example skill directory (SKILL.md layout)
   workspace.nix                  Extended workspace (shows override/extend pattern)
+.alice/
+  workspace.nix                  This repo's own workspace (registers clinotes for OpenCode)
+AGENTS.md                        Standing instructions for coding agents (dev shell, memory)
+.envrc                           direnv entry point (`use flake`)
 ```
 
 ---
@@ -296,6 +304,37 @@ A built-in example that shows how to override and extend
 
 A sample shell-script package included as a starting point for adding real
 packages to the flake.
+
+### `packages.<system>.clinotes`
+
+Hermetic build of the [clinotes](https://github.com/karthyick/clinotes) MCP
+server (project memory for coding agents) from `pkgs/clinotes.nix`, shared
+with this repository's own workspace.  Provides the `clinotes` CLI and the
+`clinotes-mcp` stdio server.
+
+### `devShells.<system>.default`
+
+A minimal dev shell with this repository's own tooling: the `alice` CLI
+(for `alice switch`) and the `clinotes` MCP server + CLI.  Enter it with
+`nix develop` or direnv (`use flake`, see `.envrc`).
+
+### Checks
+
+`nix flake check` exercises the mkWorkspace engine's option behavior, the
+`alice` CLI, and this repository's own workspace wiring.  Two checks cover
+the clinotes integration:
+
+- **`workspace-clinotes-wiring`** — evaluates `.alice/workspace.nix` the
+  way the engine does and asserts the clinotes registration is local +
+  enabled, points at the packaged `/nix/store/.../bin/clinotes-mcp`
+  binary, and carries a connect timeout raised above opencode's 30s
+  default; then provisions a scratch directory and validates the rendered
+  `.opencode/opencode.json`.
+- **`mcp-clinotes-smoke`** — spawns the packaged `clinotes-mcp`, completes
+  the MCP initialize handshake, asserts the four memory tools are
+  advertised, records a decision through `tools/call` into an isolated
+  `CLINOTES_ROOT`, and asserts the `.clinotes` index and detail files
+  materialize (probe: `checks/mcp_smoke.py`).
 
 ---
 
