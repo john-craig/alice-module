@@ -375,6 +375,33 @@ let
           '';
           example = [ "node" "npx" ];
         };
+
+        cleanup = {
+          enable = lib.mkOption {
+            type        = lib.types.bool;
+            default     = true;
+            description = ''
+              When `true` (the default), provisioning removes assets recorded in
+              the target's `.alice/workspace.lock` that the current configuration
+              no longer declares, subject to the safety rules: adopted and
+              user-modified assets are preserved unless `--force` is given.
+              `alice switch --no-clean` overrides this per run; `--clean`
+              re-enables it.
+            '';
+          };
+
+          record = lib.mkOption {
+            type        = lib.types.bool;
+            default     = true;
+            description = ''
+              When `true` (the default), provisioning records the deployed
+              workspace in `<target>/.alice/workspace.lock` and appends the lock
+              path to the target `.gitignore`.  Set to `false` to write no lock
+              at all and skip state-based cleanup (useful for packaged images);
+              any existing lock is removed on the next run.
+            '';
+          };
+        };
       }
       // lib.mapAttrs (name: h: mkHarnessOptions name h) harnesses;
   };
@@ -818,56 +845,74 @@ let
         if entry.source != null then entry.source
         else provisionPkgs.writeText destName entry.text;
 
+      isDirSource = entry:
+        entry.source != null && lib.pathIsDirectory entry.source;
+
+      # Recursively list the files (and symlinks) inside a directory source.
+      listSourceFiles = root: rel:
+        let
+          dir     = if rel == "" then root else root + "/${rel}";
+          entries = builtins.readDir dir;
+        in
+        lib.concatMap (n:
+          let
+            childRel = if rel == "" then n else "${rel}/${n}";
+            t        = entries.${n};
+          in
+          if t == "directory" then listSourceFiles root childRel
+          else [{
+            path = childRel;
+            kind = if t == "symlink" then "symlink" else "file";
+            src  = root + "/${childRel}";
+          }]
+        ) (lib.attrNames entries);
+
+      # Every file the script must write: target path, source, kind.
+      fileWrites = lib.concatMap (p:
+        let
+          e      = allFiles.${p};
+          stored = toStorePath p e;
+        in
+        if isDirSource e
+        then map (f: { target = "${p}/${f.path}"; src = f.src; kind = f.kind; })
+                 (listSourceFiles stored "")
+        else [{ target = p; src = stored; kind = "file"; }]
+      ) (lib.attrNames allFiles);
+
+      # Package binaries symlinked into .local/bin/.
+      linkEntries = lib.concatMap (pkg:
+        let
+          binDir  = "${lib.getBin pkg}/bin";
+          entries = builtins.readDir binDir;
+          names   = lib.attrNames (lib.filterAttrs (_: t: t != "directory") entries);
+        in
+        if builtins.pathExists binDir
+        then map (n: { link = ".local/bin/${n}"; target = "${binDir}/${n}"; }) names
+        else []
+      ) cfg.packages;
+
       gitignorePaths = lib.filter (p: !(allFiles.${p}.dontIgnore or false))
                          (lib.attrNames allFiles);
 
-      gitignoreStatement =
-        if gitignorePaths == [] then ""
-        else
-          let
-            addLines = lib.concatStringsSep "\n" (
-              map (p: ''grep -qxF ${lib.escapeShellArg p} "$GITIGNORE" || echo ${lib.escapeShellArg p} >> "$GITIGNORE"'')
-                gitignorePaths
-            );
-          in
-          ''
-            GITIGNORE="$TARGET_DIR/.gitignore"
-            touch "$GITIGNORE"
-            ${addLines}
-            echo "  updated .gitignore"
-          '';
+      # Direct interpolation (not `toString`) so path values keep their string
+      # context: Nix then imports the path into the store as an input of the
+      # provisioning script, making it visible inside build sandboxes.
+      # `toString` on a path drops the context and leaves only a literal —
+      # and therefore unresolvable — store path string in the script.
+      tsv  = a: b: lib.escapeShellArg "${a}\t${b}";
+      tsv3 = a: b: c: lib.escapeShellArg "${a}\t${b}\t${c}";
 
-      writeStatements = lib.concatStringsSep "\n" (
-        lib.mapAttrsToList (filePath: entry:
-          let stored = toStorePath filePath entry; in
-          ''
-            if [ -d "${stored}" ]; then
-              mkdir -p "$TARGET_DIR/${filePath}"
-              cp -r --no-preserve=mode "${stored}/." "$TARGET_DIR/${filePath}/"
-              echo "  copied directory ${filePath}"
-            else
-              install -D --mode=0644 "${stored}" "$TARGET_DIR/${filePath}"
-              echo "  wrote ${filePath}"
-            fi
-          ''
-        ) allFiles
-      );
+      writeEntriesText = lib.concatStringsSep "\n"
+        (map (w: "  ${tsv3 w.target w.src w.kind}") fileWrites);
 
-      linkStatements = lib.concatStringsSep "\n" (
-        map (pkg:
-          let binDir = "${lib.getBin pkg}/bin"; in
-          ''
-            if [ -d "${binDir}" ]; then
-              mkdir -p "$TARGET_DIR/.local/bin"
-              for bin in "${binDir}"/*; do
-                [ -e "$bin" ] || continue
-                ln -sf "$bin" "$TARGET_DIR/.local/bin/$(basename "$bin")"
-                echo "  linked $(basename "$bin")"
-              done
-            fi
-          ''
-        ) cfg.packages
-      );
+      linkEntriesText = lib.concatStringsSep "\n"
+        (map (l: "  ${tsv l.link l.target}") linkEntries);
+
+      gitignoreEntriesText = lib.concatStringsSep "\n"
+        (map (p: "  ${lib.escapeShellArg p}") gitignorePaths);
+
+      cleanDefault  = if cfg.cleanup.enable then "1" else "0";
+      recordDefault = if cfg.cleanup.record then "1" else "0";
 
       nonNativeChecks = mkNonNativeChecks name cfg;
 
@@ -881,39 +926,549 @@ let
     builtins.deepSeq checks
     provisionPkgs.writeShellApplication {
       name          = "workspace-${name}";
-      runtimeInputs = [ provisionPkgs.coreutils ];
+      runtimeInputs = [ provisionPkgs.coreutils provisionPkgs.gnugrep ];
 
       text = ''
         set -euo pipefail
 
         usage() {
           cat <<'USAGE'
-        Usage: workspace-${name} <directory>
+        Usage: workspace-${name} [OPTIONS] <directory>
 
-        Sets up the "${name}" workspace in the given directory.
+        Sets up the "${name}" workspace in the given directory and removes
+        assets that a previous deployment recorded but this configuration no
+        longer includes.
+
+        Options:
+          --dry-run     Show planned writes, links, and removals without changing anything.
+          --force       Remove adopted or user-modified orphans that are otherwise preserved.
+          --no-clean    Keep orphans; still provision and update the lock.
+          --clean       Enable cleanup even when the workspace disables it.
+          --clean-only  Remove orphans only; do not write included assets.
+          -h, --help    Show this help.
 
         Arguments:
-          directory   Path to the target directory (must already exist)
+          directory     Path to the target directory (must already exist)
         USAGE
         }
 
-        if [ "$#" -ne 1 ]; then
+        CLEAN_DEFAULT=${cleanDefault}
+        RECORD_DEFAULT=${recordDefault}
+        WS_NAME=${lib.escapeShellArg name}
+        LOCK_REL=".alice/workspace.lock"
+
+        DRY_RUN=0
+        FORCE=0
+        NO_CLEAN=0
+        CLEAN_OVERRIDE=""
+        CLEAN_ONLY=0
+        TARGET_DIR=""
+
+        while [ "$#" -gt 0 ]; do
+          case "$1" in
+            --dry-run)    DRY_RUN=1; shift ;;
+            --force)      FORCE=1; shift ;;
+            --no-clean)   NO_CLEAN=1; shift ;;
+            --clean)      CLEAN_OVERRIDE=1; shift ;;
+            --clean-only) CLEAN_ONLY=1; shift ;;
+            -h|--help)    usage; exit 0 ;;
+            --)
+              shift
+              while [ "$#" -gt 0 ]; do
+                if [ -n "$TARGET_DIR" ]; then
+                  echo "Error: exactly one directory argument is required." >&2
+                  usage >&2
+                  exit 1
+                fi
+                TARGET_DIR="$1"; shift
+              done
+              ;;
+            -*)
+              echo "Error: unknown option: $1" >&2
+              usage >&2
+              exit 1
+              ;;
+            *)
+              if [ -n "$TARGET_DIR" ]; then
+                echo "Error: exactly one directory argument is required." >&2
+                usage >&2
+                exit 1
+              fi
+              TARGET_DIR="$1"; shift
+              ;;
+          esac
+        done
+
+        if [ -z "$TARGET_DIR" ]; then
           echo "Error: exactly one argument (directory) is required." >&2
           usage >&2
           exit 1
         fi
-
-        TARGET_DIR="$1"
 
         if [ ! -d "$TARGET_DIR" ]; then
           echo "Error: directory does not exist: $TARGET_DIR" >&2
           exit 1
         fi
 
+        TARGET_DIR="$(cd "$TARGET_DIR" && pwd)"
+        LOCK="$TARGET_DIR/$LOCK_REL"
+        GITIGNORE="$TARGET_DIR/.gitignore"
+
+        # Effective cleanup: module default, overridden by --clean / --no-clean.
+        CLEAN_ACTIVE="$CLEAN_DEFAULT"
+        if [ -n "$CLEAN_OVERRIDE" ]; then CLEAN_ACTIVE=1; fi
+        if [ "$NO_CLEAN" = "1" ]; then CLEAN_ACTIVE=0; fi
+        if [ "$RECORD_DEFAULT" = "0" ]; then CLEAN_ACTIVE=0; fi
+
+        warn() { printf 'alice: %s\n' "$*" >&2; }
+
+        is_valid_rel() {
+          local p="$1"
+          [ -n "$p" ] || return 1
+          [ "$p" = "." ] && return 1
+          case "$p" in
+            /*) return 1 ;;
+          esac
+          case "/$p/" in
+            */../*) return 1 ;;
+          esac
+          case "$p" in
+            *$'\t'*|*$'\n'*) return 1 ;;
+          esac
+          return 0
+        }
+
+        declare -A OLD_KIND=() OLD_FP=() OLD_ADOPT=() OLD_GI=()
+        HAVE_LOCK=0
+        OLD_WS=""
+
+        if [ -f "$LOCK" ]; then
+          HAVE_LOCK=1
+          while IFS=$'\t' read -r k p f a || [ -n "$k" ]; do
+            case "$k" in
+              alice-workspace-lock) ;;
+              workspace) OLD_WS="$p" ;;
+              file|dir|symlink)
+                if is_valid_rel "$p"; then
+                  OLD_KIND["$p"]="$k"
+                  OLD_FP["$p"]="$f"
+                  OLD_ADOPT["$p"]="''${a:--}"
+                else
+                  warn "ignoring invalid lock path: $p"
+                fi
+                ;;
+              gitignore)
+                if is_valid_rel "$p"; then OLD_GI["$p"]=1; fi
+                ;;
+              "") ;;
+              *) warn "ignoring unknown lock entry: $k" ;;
+            esac
+          done < "$LOCK"
+        fi
+
+        if [ "$HAVE_LOCK" = "1" ] && [ -n "$OLD_WS" ] && [ "$OLD_WS" != "$WS_NAME" ]; then
+          echo "alice: note: this target was last deployed from workspace '$OLD_WS'; reconciling to '$WS_NAME'."
+        fi
+
+        declare -A NEW_KIND=() NEW_FP=() NEW_ADOPT=() NEW_GI=()
+
+        adopt_for() {
+          local p="$1"
+          if [ -n "''${OLD_KIND[$p]+x}" ]; then
+            printf '%s' "''${OLD_ADOPT[$p]:--}"
+          elif [ -e "$TARGET_DIR/$p" ] || [ -L "$TARGET_DIR/$p" ]; then
+            printf 'A'
+          else
+            printf '-'
+          fi
+        }
+
+        ensure_dir_chain() {
+          local rel="$1"
+          if [ -z "$rel" ] || [ "$rel" = "." ]; then return 0; fi
+          local acc="" part
+          local IFS='/'
+          for part in $rel; do
+            [ -z "$part" ] && continue
+            if [ -z "$acc" ]; then acc="$part"; else acc="$acc/$part"; fi
+            if [ ! -d "$TARGET_DIR/$acc" ]; then
+              if [ "$DRY_RUN" = "0" ]; then mkdir -p "$TARGET_DIR/$acc"; fi
+              NEW_KIND["$acc"]="dir"
+              NEW_FP["$acc"]="-"
+              NEW_ADOPT["$acc"]="-"
+            fi
+          done
+        }
+
+        # Keep lock directory entries that are still ancestors of a desired
+        # asset; only directories with no remaining desired descendant become
+        # pruning candidates.
+        carry_over_dirs() {
+          local p q keep
+          for p in "''${!OLD_KIND[@]}"; do
+            [ "''${OLD_KIND[$p]}" = "dir" ] || continue
+            keep=0
+            for q in "''${!NEW_KIND[@]}"; do
+              case "$q" in "$p"/*) keep=1; break ;; esac
+            done
+            if [ "$keep" = "1" ]; then
+              NEW_KIND["$p"]="dir"
+              NEW_FP["$p"]="-"
+              NEW_ADOPT["$p"]="-"
+            fi
+          done
+        }
+
+        WRITE_ENTRIES=(
+        ${writeEntriesText}
+        )
+
+        LINK_ENTRIES=(
+        ${linkEntriesText}
+        )
+
+        GITIGNORE_PATHS=(
+        ${gitignoreEntriesText}
+        )
+
+        gitignore_has() {
+          [ -f "$GITIGNORE" ] && grep -qxF "$1" "$GITIGNORE"
+        }
+
+        claim_gitignore() {
+          local p="$1"
+          if gitignore_has "$p"; then
+            if [ -n "''${OLD_GI[$p]+x}" ]; then NEW_GI["$p"]=1; fi
+          else
+            if [ "$DRY_RUN" = "0" ]; then
+              touch "$GITIGNORE"
+              printf '%s\n' "$p" >> "$GITIGNORE"
+              echo "  updated .gitignore"
+            else
+              echo "  would update .gitignore"
+            fi
+            NEW_GI["$p"]=1
+          fi
+        }
+
+        prune_gitignore() {
+          local p="$1"
+          [ -f "$GITIGNORE" ] || return 0
+          grep -qxF "$p" "$GITIGNORE" || return 0
+          if [ "$DRY_RUN" = "1" ]; then
+            echo "  would remove .gitignore line: $p"
+            return 0
+          fi
+          local tmp
+          tmp="$(mktemp)"
+          grep -vxF "$p" "$GITIGNORE" > "$tmp" || true
+          cat "$tmp" > "$GITIGNORE"
+          rm -f "$tmp"
+          echo "  removed .gitignore line: $p"
+        }
+
         echo "Setting up workspace '${name}' in $TARGET_DIR ..."
-        ${writeStatements}
-        ${linkStatements}
-        ${gitignoreStatement}
+
+        if [ "$CLEAN_ONLY" = "0" ]; then
+          for entry in "''${WRITE_ENTRIES[@]}"; do
+            IFS=$'\t' read -r target src kind <<< "$entry"
+            if ! is_valid_rel "$target"; then
+              warn "skipping invalid path: $target"
+              continue
+            fi
+            adopted="$(adopt_for "$target")"
+            ensure_dir_chain "$(dirname "$target")"
+            if [ "$DRY_RUN" = "1" ]; then
+              echo "  would write $target"
+            else
+              if [ "$kind" = "symlink" ]; then
+                ln -sfn "$(readlink "$src")" "$TARGET_DIR/$target"
+              else
+                install -D --mode=0644 "$src" "$TARGET_DIR/$target"
+              fi
+              echo "  wrote $target"
+            fi
+            NEW_KIND["$target"]="$kind"
+            NEW_ADOPT["$target"]="$adopted"
+            if [ "$kind" = "symlink" ]; then
+              NEW_FP["$target"]="$(readlink "$src")"
+            else
+              NEW_FP["$target"]="sha256:$(sha256sum "$src" | cut -d' ' -f1)"
+            fi
+          done
+
+          for entry in "''${LINK_ENTRIES[@]}"; do
+            IFS=$'\t' read -r link target <<< "$entry"
+            if ! is_valid_rel "$link"; then
+              warn "skipping invalid path: $link"
+              continue
+            fi
+            adopted="$(adopt_for "$link")"
+            ensure_dir_chain "$(dirname "$link")"
+            if [ "$DRY_RUN" = "1" ]; then
+              echo "  would link $link -> $target"
+            else
+              ln -sf "$target" "$TARGET_DIR/$link"
+              echo "  linked $link"
+            fi
+            NEW_KIND["$link"]="symlink"
+            NEW_ADOPT["$link"]="$adopted"
+            NEW_FP["$link"]="$target"
+          done
+
+          carry_over_dirs
+
+          for p in "''${GITIGNORE_PATHS[@]}"; do
+            is_valid_rel "$p" || continue
+            claim_gitignore "$p"
+          done
+
+          if [ "$RECORD_DEFAULT" = "1" ] && ! gitignore_has ".alice/workspace.lock"; then
+            if [ "$DRY_RUN" = "0" ]; then
+              touch "$GITIGNORE"
+              printf '%s\n' ".alice/workspace.lock" >> "$GITIGNORE"
+              echo "  updated .gitignore"
+            else
+              echo "  would update .gitignore"
+            fi
+          fi
+        fi
+
+        # --clean-only: derive the deployed set from the desired set and what
+        # currently exists, without writing any included asset.
+        if [ "$CLEAN_ONLY" = "1" ]; then
+          for entry in "''${WRITE_ENTRIES[@]}"; do
+            IFS=$'\t' read -r target src kind <<< "$entry"
+            is_valid_rel "$target" || continue
+            if [ "$kind" = "symlink" ]; then
+              if [ -L "$TARGET_DIR/$target" ]; then
+                NEW_KIND["$target"]="symlink"
+                NEW_FP["$target"]="$(readlink "$TARGET_DIR/$target")"
+                NEW_ADOPT["$target"]="$(adopt_for "$target")"
+              fi
+            elif [ -e "$TARGET_DIR/$target" ] && [ ! -L "$TARGET_DIR/$target" ]; then
+              NEW_KIND["$target"]="file"
+              NEW_FP["$target"]="sha256:$(sha256sum "$TARGET_DIR/$target" | cut -d' ' -f1)"
+              NEW_ADOPT["$target"]="$(adopt_for "$target")"
+            fi
+          done
+
+          for entry in "''${LINK_ENTRIES[@]}"; do
+            IFS=$'\t' read -r link target <<< "$entry"
+            is_valid_rel "$link" || continue
+            if [ -L "$TARGET_DIR/$link" ]; then
+              NEW_KIND["$link"]="symlink"
+              NEW_FP["$link"]="$(readlink "$TARGET_DIR/$link")"
+              NEW_ADOPT["$link"]="$(adopt_for "$link")"
+            fi
+          done
+
+          carry_over_dirs
+
+          for p in "''${GITIGNORE_PATHS[@]}"; do
+            is_valid_rel "$p" || continue
+            if [ -n "''${OLD_GI[$p]+x}" ]; then NEW_GI["$p"]=1; fi
+          done
+
+          if [ "$RECORD_DEFAULT" = "1" ] && ! gitignore_has ".alice/workspace.lock"; then
+            if [ "$DRY_RUN" = "0" ]; then
+              touch "$GITIGNORE"
+              printf '%s\n' ".alice/workspace.lock" >> "$GITIGNORE"
+              echo "  updated .gitignore"
+            else
+              echo "  would update .gitignore"
+            fi
+          fi
+        fi
+
+        delete_file_orphan() {
+          local p="$1"
+          local dest="$TARGET_DIR/$p"
+          local adopted="''${OLD_ADOPT[$p]:--}"
+          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then return 0; fi
+          if [ "$adopted" = "A" ] && [ "$FORCE" != "1" ]; then
+            warn "preserved adopted orphan: $p"
+            carry_orphan "$p"
+            return 0
+          fi
+          local cur
+          if [ -L "$dest" ]; then
+            cur="symlink:$(readlink "$dest")"
+          else
+            cur="sha256:$(sha256sum "$dest" | cut -d' ' -f1)"
+          fi
+          if [ "$cur" != "''${OLD_FP[$p]}" ] && [ "$FORCE" != "1" ]; then
+            warn "preserved modified orphan: $p"
+            carry_orphan "$p"
+            return 0
+          fi
+          if [ "$DRY_RUN" = "1" ]; then
+            echo "  would remove $p"
+          else
+            rm -f "$dest"
+            echo "  removed $p"
+          fi
+        }
+
+        delete_link_orphan() {
+          local p="$1"
+          local dest="$TARGET_DIR/$p"
+          local adopted="''${OLD_ADOPT[$p]:--}"
+          if [ ! -L "$dest" ] && [ ! -e "$dest" ]; then return 0; fi
+          if [ "$adopted" = "A" ] && [ "$FORCE" != "1" ]; then
+            warn "preserved adopted orphan: $p"
+            carry_orphan "$p"
+            return 0
+          fi
+          if [ -L "$dest" ]; then
+            if [ "$(readlink "$dest")" != "''${OLD_FP[$p]}" ] && [ "$FORCE" != "1" ]; then
+              warn "preserved modified orphan: $p"
+              carry_orphan "$p"
+              return 0
+            fi
+          elif [ "$FORCE" != "1" ]; then
+            warn "preserved modified orphan: $p (no longer a symlink)"
+            carry_orphan "$p"
+            return 0
+          fi
+          if [ "$DRY_RUN" = "1" ]; then
+            echo "  would remove $p"
+          else
+            rm -f "$dest"
+            echo "  removed $p"
+          fi
+        }
+
+        delete_dir_orphan() {
+          local p="$1"
+          local dest="$TARGET_DIR/$p"
+          [ -d "$dest" ] || return 0
+          if [ "$DRY_RUN" = "1" ]; then
+            echo "  would prune directory $p (if empty)"
+          else
+            if rmdir "$dest" 2>/dev/null; then
+              echo "  pruned directory $p"
+            else
+              echo "  kept non-empty directory $p"
+              carry_orphan "$p"
+            fi
+          fi
+        }
+
+        # Keep a preserved orphan in the new lock, carrying over its
+        # recorded fingerprint and adoption flag: the file is still
+        # deployed, and a later run (with --force, or after cleanup is
+        # re-enabled) must still be able to reconcile it.  Only orphans
+        # actually removed — or already missing — drop out of the lock.
+        carry_orphan() {
+          local p="$1"
+          NEW_KIND["$p"]="''${OLD_KIND[$p]}"
+          NEW_FP["$p"]="''${OLD_FP[$p]}"
+          NEW_ADOPT["$p"]="''${OLD_ADOPT[$p]:--}"
+        }
+
+        # Cleanup is disabled for this run (--no-clean or the module
+        # opt-out): carry every recorded asset that still exists over to
+        # the new lock so the deferral is per-run, not permanent, and a
+        # later run (or `alice clean`) can still reconcile them.
+        carry_all_orphans() {
+          local p
+          for p in "''${!OLD_KIND[@]}"; do
+            if [ -z "''${NEW_KIND[$p]+x}" ]; then
+              if [ -e "$TARGET_DIR/$p" ] || [ -L "$TARGET_DIR/$p" ]; then
+                carry_orphan "$p"
+              fi
+            fi
+          done
+          for p in "''${!OLD_GI[@]}"; do
+            if [ -z "''${NEW_GI[$p]+x}" ]; then
+              NEW_GI["$p"]=1
+            fi
+          done
+        }
+
+        cleanup_orphans() {
+          local -a file_orphans=() link_orphans=() dir_orphans=()
+          local p
+          for p in "''${!OLD_KIND[@]}"; do
+            if [ -z "''${NEW_KIND[$p]+x}" ]; then
+              case "''${OLD_KIND[$p]}" in
+                file)    file_orphans+=("$p") ;;
+                symlink) link_orphans+=("$p") ;;
+                dir)     dir_orphans+=("$p") ;;
+              esac
+            fi
+          done
+
+          for p in "''${file_orphans[@]}"; do delete_file_orphan "$p"; done
+          for p in "''${link_orphans[@]}"; do delete_link_orphan "$p"; done
+
+          for p in "''${!OLD_GI[@]}"; do
+            if [ -z "''${NEW_GI[$p]+x}" ]; then
+              if [ -n "''${NEW_KIND[$p]+x}" ]; then
+                # Preserved orphan: the asset is still deployed, so keep
+                # owning its .gitignore line in the new lock.  Only lines
+                # whose asset is actually gone are pruned.
+                NEW_GI["$p"]=1
+              else
+                prune_gitignore "$p"
+              fi
+            fi
+          done
+
+          while IFS= read -r entry; do
+            [ -z "$entry" ] && continue
+            delete_dir_orphan "$entry"
+          done < <(for p in "''${dir_orphans[@]}"; do
+                     printf '%s\t%s\n' "''${#p}" "$p"
+                   done | LC_ALL=C sort -rn | cut -f2-)
+        }
+
+        write_lock() {
+          if [ "$RECORD_DEFAULT" = "0" ]; then return 0; fi
+          if [ "$DRY_RUN" = "1" ]; then
+            echo "  would update .alice/workspace.lock"
+            return 0
+          fi
+          mkdir -p "$TARGET_DIR/.alice"
+          local tmp
+          tmp="$(mktemp "$TARGET_DIR/.alice/workspace.lock.XXXXXX")"
+          {
+            printf 'alice-workspace-lock\t1\n'
+            printf 'workspace\t%s\n' "$WS_NAME"
+            for p in "''${!NEW_KIND[@]}"; do
+              printf '%s\t%s\t%s\t%s\n' "''${NEW_KIND[$p]}" "$p" "''${NEW_FP[$p]}" "''${NEW_ADOPT[$p]:--}"
+            done | LC_ALL=C sort
+            for p in "''${!NEW_GI[@]}"; do
+              printf 'gitignore\t%s\t-\t-\n' "$p"
+            done | LC_ALL=C sort
+          } > "$tmp"
+          mv "$tmp" "$LOCK"
+          echo "  updated .alice/workspace.lock"
+        }
+
+        if [ "$RECORD_DEFAULT" = "1" ]; then
+          if [ "$HAVE_LOCK" = "1" ] && [ "$CLEAN_ACTIVE" = "1" ]; then
+            cleanup_orphans
+          elif [ "$HAVE_LOCK" = "1" ]; then
+            echo "alice: cleanup disabled; keeping recorded assets"
+            carry_all_orphans
+          else
+            echo "alice: no lock found; recording baseline (cleanup begins on the next switch)"
+          fi
+          write_lock
+        else
+          if [ -f "$LOCK" ]; then
+            if [ "$DRY_RUN" = "1" ]; then
+              echo "  would remove .alice/workspace.lock (recording disabled)"
+            else
+              rm -f "$LOCK"
+              echo "  removed .alice/workspace.lock (recording disabled)"
+            fi
+          fi
+          warn "workspace.cleanup.record = false: no lock written and cleanup skipped"
+        fi
+
         echo "Done."
       '';
     };

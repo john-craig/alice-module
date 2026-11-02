@@ -173,7 +173,70 @@ link.
 | `--native` | | Force `workspace.native = true`, overriding the module declaration. |
 | `--no-native` | | Force `workspace.native = false`, overriding the module declaration. |
 | `--host-binaries <file>` | | Path to the host binaries manifest. Defaults to `.alice/host-binaries` in the target directory. |
+| `--dry-run` | | Show planned writes, links, and removals; change nothing (the lock and `.gitignore` are left untouched). |
+| `--force` | | Also remove adopted or user-modified orphans that cleanup would otherwise preserve. |
+| `--no-clean` | | Keep orphans for this run; still provision and update the lock. |
+| `--clean` | | Enable cleanup even when the workspace sets `workspace.cleanup.enable = false`. |
 | `--help` | `-h` | Show usage. |
+
+### Cleaning up removed assets
+
+Provisioning is not just additive.  Every run records what it deployed into a
+single lock file at `<target>/.alice/workspace.lock` — one entry per asset with
+its target-relative path, kind (file, directory, or symlink), a content
+fingerprint (SHA-256 of file contents, or the link target for symlinks), an
+adoption flag, and the `.gitignore` lines alice owns.  A header names the
+workspace configuration that produced the lock.  The lock is deterministic
+(same configuration + same target state ⇒ same lock), replaced atomically, and
+its own path is appended to the target's `.gitignore`.
+
+**Switching configurations.**  When a switch runs against a target that
+already has a lock, alice diffs the lock against the newly evaluated
+configuration and removes assets the new configuration no longer declares:
+files, symlinks, package links in `.local/bin/`, directories that become
+empty, and the `.gitignore` lines alice wrote for them.  Content alice did not
+record is never touched, and a directory holding any unmanaged entry is left
+in place.
+
+**Migration.**  The first run against a target without a lock only records the
+baseline — nothing is removed.  Cleanup begins with the *next* switch, so
+adopting the lock never deletes pre-existing state on its own.
+
+**Safety.**  Assets you have modified since provisioning — and files that
+existed before alice first wrote them (*adopted* files) — are preserved with a
+warning instead of removed.  Preserved orphans stay recorded in the lock, so a
+later run can still reconcile them.  Pass `--force` to remove them:
+
+```bash
+alice switch --force
+```
+
+**Preview.**  `--dry-run` prints the planned writes, links, and removals and
+changes nothing — the lock, `.gitignore`, and target tree are left as they
+are.
+
+**Opting out.**  Cleanup can be disabled per run or per workspace:
+
+- `alice switch --no-clean` — keep orphans for this run, but still provision
+  and update the lock (the deferral is per-run; the next normal switch
+  reconciles them).
+- `workspace.cleanup.enable = false` — same behavior declared in the module;
+  `alice switch --clean` re-enables cleanup for one run.
+- `workspace.cleanup.record = false` — write no lock at all and remove an
+  existing one: provisioning becomes purely additive again and nothing is
+  ever cleaned up.
+
+**`alice clean`.**  To reconcile a target without re-provisioning it, use:
+
+```bash
+alice clean                 # remove orphans recorded in the lock
+alice clean --dry-run       # preview the removals
+alice clean --force         # also remove adopted/modified orphans
+```
+
+`alice clean` evaluates the workspace configuration and runs only the
+reconciliation step against the recorded lock.  It accepts the same
+`--file`/`--target`/`--name`/`--system` selection flags as `alice switch`.
 
 ---
 
@@ -234,6 +297,7 @@ examples/
   workspace.nix                  Extended workspace (shows override/extend pattern)
 .alice/
   workspace.nix                  This repo's own workspace (registers clinotes for OpenCode)
+  workspace.lock                 Deployed-state lock written by provisioning (gitignored)
 AGENTS.md                        Standing instructions for coding agents (dev shell, memory)
 .envrc                           direnv entry point (`use flake`)
 ```
@@ -335,6 +399,37 @@ the clinotes integration:
   advertised, records a decision through `tools/call` into an isolated
   `CLINOTES_ROOT`, and asserts the `.clinotes` index and detail files
   materialize (probe: `checks/mcp_smoke.py`).
+
+The cleanup behavior is covered by a family of checks that switch one temp
+target between two configurations (`cleanup-full` → `cleanup-reduced`) and
+assert the resulting tree and lock:
+
+- **`cleanup-removes-orphans`** — assets dropped from the configuration are
+  removed, remaining assets survive, and the lock names the new
+  configuration.
+- **`cleanup-preserves-modified`** — a user-modified orphan is preserved with
+  a warning and removed by a later `--force` run.
+- **`cleanup-baseline-adoption`** — a pre-existing file is *adopted*
+  (flagged `A` in the lock), preserved as an orphan without `--force`, and
+  removed with it.
+- **`cleanup-dry-run`** — planned removals are printed, the tree and lock
+  stay byte-identical.
+- **`cleanup-opt-outs`** — `--no-clean`, `workspace.cleanup.enable = false`,
+  and `workspace.cleanup.record = false` each leave orphans in place (and
+  the last removes the lock entirely).
+- **`cleanup-unmanaged-and-gitignore`** — unmanaged files and directories
+  survive cleanup; alice-owned `.gitignore` lines are pruned with their
+  assets while user-written lines stay.
+- **`cleanup-symlinks`** — orphaned package links are removed, unmanaged
+  links in `.local/bin/` are preserved.
+- **`cleanup-lock-self-ignore`** — the lock exists, is versioned, and is
+  ignored via the target's `.gitignore`.
+- **`cleanup-lock-determinism`** — provisioning the same configuration
+  twice, and through both `mkWorkspaceConfig .provision` and the legacy
+  `mkWorkspace`, yields byte-identical target trees including the lock.
+- **`alice-clean-cli`** — `alice clean` resolves the workspace and invokes
+  the provisioning script with `--clean-only` plus the forwarded
+  `--dry-run`/`--force` flags (against a mocked `nix`).
 
 ---
 
@@ -661,6 +756,30 @@ This option is only meaningful when `workspace.native = false`.  When
 See [Non-native workspaces](#non-native-workspaces) for the manifest format and
 how `--host-binaries` interacts with this option.
 
+### `workspace.cleanup.enable`
+
+| | |
+|---|---|
+| **Type** | `bool` |
+| **Default** | `true` |
+
+Whether switches reconcile the deployed workspace against the recorded lock
+(see [Cleaning up removed assets](#cleaning-up-removed-assets)).  When
+`false`, provisioning is purely additive: orphans are kept (but stay recorded,
+so cleanup can be re-enabled later or forced for one run with
+`alice switch --clean`).
+
+### `workspace.cleanup.record`
+
+| | |
+|---|---|
+| **Type** | `bool` |
+| **Default** | `true` |
+
+Whether provisioning maintains `<target>/.alice/workspace.lock`.  When
+`false`, no lock is written (and an existing one is removed) — cleanup becomes
+impossible because nothing records what alice deployed.
+
 ### `fileEntry` submodule
 
 | Field | Type | Default | Description |
@@ -719,7 +838,11 @@ script has two Nix expression files baked in at build time:
    `--arg` / `--argstr`, keeping the expression file itself static.
 
 3. **Provision** — the resulting `workspace-<name>` script is executed against
-   the target directory.
+   the target directory.  It writes the declared assets, updates the
+   `.gitignore`, reconciles the deployed state against
+   `.alice/workspace.lock` (removing orphans, preserving adopted or modified
+   files), and rewrites the lock — see
+   [Cleaning up removed assets](#cleaning-up-removed-assets).
 
 This is the same evaluation model as `home-manager switch`: the host's Nix
 daemon does the building; the CLI is a thin driver that orchestrates it.

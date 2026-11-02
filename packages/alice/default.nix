@@ -109,6 +109,7 @@ pkgs.writeShellApplication {
     Subcommands:
       init          Create a .alice/workspace.nix starter file in a directory.
       switch        Evaluate a workspace.nix file and provision a target directory.
+      clean         Remove assets the current configuration no longer includes.
 
     Options for init:
       -t, --target  <dir>    Directory to initialise (defaults to current directory).
@@ -135,6 +136,21 @@ pkgs.writeShellApplication {
                                   native = false (default: .alice/host-binaries inside
                                   the target directory).  The manifest is a plain text
                                   file with one executable name per line.
+          --dry-run               Show planned writes, links, and removals; change nothing.
+          --force                 Remove adopted or user-modified orphans that are
+                                  otherwise preserved.
+          --no-clean              Keep orphans; still provision and update the lock.
+          --clean                 Enable cleanup even when the workspace disables it.
+      -h, --help                  Show this help message.
+
+    Options for clean:
+      -f, --file         <file>   Path to workspace.nix (default: .alice/workspace.nix).
+      -t, --target       <dir>    Target directory to clean (default: current directory).
+      -n, --name         <name>   Workspace name key inside the file.
+                                  Defaults to the first key found in the file.
+      -s, --system       <sys>    Nix system string (defaults to the running system).
+          --dry-run               Show planned removals; change nothing.
+          --force                 Remove adopted or user-modified orphans.
       -h, --help                  Show this help message.
 
     Examples:
@@ -148,6 +164,9 @@ pkgs.writeShellApplication {
       alice switch --no-native
       alice switch --no-native --host-binaries /etc/alice/host-binaries
       alice switch --native
+      alice switch --dry-run
+      alice clean
+      alice clean --dry-run --target ~/projects/my-project
     USAGE
     }
 
@@ -599,6 +618,10 @@ pkgs.writeShellApplication {
       local nix_system=""
       local ws_native=""           # "" = defer to module; "1" = native; "0" = non-native
       local host_binaries_file=""  # "" = use default (.alice/host-binaries in target dir)
+      local dry_run=0
+      local force=0
+      local no_clean=0
+      local clean_flag=0
 
       # Parse options
       while [ "$#" -gt 0 ]; do
@@ -610,6 +633,10 @@ pkgs.writeShellApplication {
           --native)            ws_native="1";          shift   ;;
           --no-native)         ws_native="0";          shift   ;;
           --host-binaries)     host_binaries_file="$2"; shift 2 ;;
+          --dry-run)           dry_run=1;              shift   ;;
+          --force)             force=1;                shift   ;;
+          --no-clean)          no_clean=1;             shift   ;;
+          --clean)             clean_flag=1;           shift   ;;
           -h|--help)           usage; exit 0 ;;
           *) echo "alice switch: unknown option: $1" >&2; usage >&2; exit 1 ;;
         esac
@@ -803,8 +830,121 @@ pkgs.writeShellApplication {
         --argstr wsNative      "$ws_native_resolved" \
         -f "$BUILD_WORKSPACE_NIX")"
 
+      local -a prov_args=()
+      [ "$dry_run" = 1 ]    && prov_args+=(--dry-run)
+      [ "$force" = 1 ]      && prov_args+=(--force)
+      [ "$no_clean" = 1 ]   && prov_args+=(--no-clean)
+      [ "$clean_flag" = 1 ] && prov_args+=(--clean)
+
       echo "alice: provisioning '$target_dir' ..."
-      "$result/bin/workspace-$ws_name" "$target_dir"
+      "$result/bin/workspace-$ws_name" "''${prov_args[@]}" "$target_dir"
+      echo "alice: done."
+    }
+
+    # ---------------------------------------------------------------------------
+    # cmd_clean — implement `alice clean`
+    #
+    # Re-evaluate the workspace and run the provisioning script in
+    # --clean-only mode: only assets recorded in .alice/workspace.lock that
+    # the configuration no longer declares are removed.
+    # ---------------------------------------------------------------------------
+    cmd_clean() {
+      local workspace_file=""
+      local target_dir=""
+      local ws_name=""
+      local nix_system=""
+      local dry_run=0
+      local force=0
+
+      while [ "$#" -gt 0 ]; do
+        case "$1" in
+          -f|--file)   workspace_file="$2"; shift 2 ;;
+          -t|--target) target_dir="$2";     shift 2 ;;
+          -n|--name)   ws_name="$2";        shift 2 ;;
+          -s|--system) nix_system="$2";     shift 2 ;;
+          --dry-run)   dry_run=1;           shift ;;
+          --force)     force=1;             shift ;;
+          -h|--help)   usage; exit 0 ;;
+          *) echo "alice clean: unknown option: $1" >&2; usage >&2; exit 1 ;;
+        esac
+      done
+
+      if [ -z "$workspace_file" ]; then
+        workspace_file=".alice/workspace.nix"
+      fi
+      if [ -z "$target_dir" ]; then
+        target_dir="."
+      fi
+
+      workspace_file="$(realpath "$workspace_file")"
+
+      if [ ! -f "$workspace_file" ]; then
+        echo "alice clean: workspace file not found: $workspace_file" >&2
+        exit 1
+      fi
+      if [ ! -d "$target_dir" ]; then
+        echo "alice clean: target directory does not exist: $target_dir" >&2
+        exit 1
+      fi
+
+      target_dir="$(realpath "$target_dir")"
+
+      if [ -z "$nix_system" ]; then
+        nix_system="$(nix eval --impure --raw --expr 'builtins.currentSystem')"
+      fi
+
+      if [ -z "$ws_name" ]; then
+        ws_name="$(nix eval --impure --raw --expr "
+          let
+            pkgs = import <nixpkgs> {};
+            mod  = import $workspace_file {
+              inherit pkgs;
+              utils      = { root = p: p; repo = _: p: p; };
+              workspaces = {};
+            };
+          in
+          builtins.head (builtins.attrNames mod.workspaces)
+        " 2>/dev/null)" || true
+
+        if [ -z "$ws_name" ]; then
+          echo "alice clean: could not auto-detect workspace name from $workspace_file" >&2
+          echo "             Pass --name <name> explicitly." >&2
+          exit 1
+        fi
+      fi
+
+      local ws_native_resolved
+      ws_native_resolved="$(nix eval --impure --raw --expr "
+        let
+          pkgs = import <nixpkgs> {};
+          mod  = import $workspace_file {
+            inherit pkgs;
+            utils      = { root = p: p; repo = _: p: p; };
+            workspaces = {};
+          };
+          ws = mod.workspaces.\"$ws_name\" or {};
+          native = (ws.workspace or {}).native or true;
+        in
+        if native then \"1\" else \"0\"
+      " 2>/dev/null)" || true
+      if [ -z "$ws_native_resolved" ]; then
+        ws_native_resolved="1"
+      fi
+
+      echo "alice: building workspace '$ws_name' for $nix_system ..."
+      result="$(nix build --impure --no-link --print-out-paths \
+        --arg    workspaceFile "$workspace_file" \
+        --argstr wsName        "$ws_name" \
+        --argstr system        "$nix_system" \
+        --argstr wsNative      "$ws_native_resolved" \
+        -f "$BUILD_WORKSPACE_NIX")"
+
+      local -a clean_args=(--clean-only)
+      [ "$dry_run" = 1 ] && clean_args+=(--dry-run)
+      [ "$force" = 1 ]   && clean_args+=(--force)
+
+      echo "alice: cleaning '$target_dir' ..."
+      "$result/bin/workspace-$ws_name" "''${clean_args[@]}" "$target_dir"
       echo "alice: done."
     }
 
@@ -822,6 +962,7 @@ pkgs.writeShellApplication {
     case "$subcommand" in
       init)      cmd_init   "$@" ;;
       switch)    cmd_switch "$@" ;;
+      clean)     cmd_clean  "$@" ;;
       -h|--help) usage; exit 0 ;;
       *)
         echo "alice: unknown subcommand: $subcommand" >&2

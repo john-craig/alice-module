@@ -414,6 +414,78 @@
             }
           '';
 
+          # ------------------------------------------------------------------
+          # Cleanup test workspaces.  Each is provisioned under its own name so
+          # one target can be switched from one configuration to another.
+          # ------------------------------------------------------------------
+          mkCleanupWs = fileName: name: body:
+            mkEngine {} name (pkgs.writeText fileName ''
+              { pkgs, ... }:
+              { workspaces."${name}" = {
+                ${body}
+              }; }
+            '');
+
+          cleanupFull = mkCleanupWs "cleanup-full.nix" "cleanup-full" ''
+            workspace.file."keep.txt" = "keep\n";
+            workspace.file."drop.txt" = "drop\n";
+            workspace.bob.rules."keep.md" = "keep rule\n";
+            workspace.bob.rules."drop.md" = "drop rule\n";
+            workspace.bob.skills."old-skill/SKILL.md" = "old skill\n";
+            workspace.bob.mcpServers."s1" = { command = "npx"; };
+            workspace.packages = [ pkgs.ripgrep ];
+          '';
+
+          cleanupReduced = mkCleanupWs "cleanup-reduced.nix" "cleanup-reduced" ''
+            workspace.file."keep.txt" = "keep\n";
+            workspace.bob.rules."keep.md" = "keep rule\n";
+          '';
+
+          cleanupDisabled = mkCleanupWs "cleanup-disabled.nix" "cleanup-disabled" ''
+            workspace.cleanup.enable = false;
+            workspace.file."keep.txt" = "keep\n";
+          '';
+
+          cleanupNoRecord = mkCleanupWs "cleanup-norecord.nix" "cleanup-norecord" ''
+            workspace.cleanup.record = false;
+            workspace.file."keep.txt" = "keep\n";
+          '';
+
+          cleanupAdoptA = mkCleanupWs "cleanup-adopt-a.nix" "cleanup-adopt-a" ''
+            workspace.file."adopted.txt" = "from alice\n";
+            workspace.file."created.txt" = "created by alice\n";
+          '';
+
+          cleanupEmptyB = mkCleanupWs "cleanup-empty-b.nix" "cleanup-empty-b" "";
+
+          # Mocked nix for the `alice clean` CLI check: answers the system and
+          # native evaluations and returns a prepared provisioning script path.
+          cleanupMockNix = pkgs.writeShellScriptBin "nix" ''
+            case "$1" in
+              eval)
+                case "$*" in
+                  *currentSystem*) printf '%s\n' "${system}" ;;
+                  *attrNames*)     printf '%s\n' "cli-ws" ;;
+                  *native*)        printf '%s\n' "1" ;;
+                  *)               printf '%s\n' "1" ;;
+                esac
+                ;;
+              build) printf '%s\n' "$FAKE_RESULT" ;;
+              *) echo "unexpected nix invocation: $*" >&2; exit 1 ;;
+            esac
+          '';
+
+          aliceWithMockNix = pkgs.callPackage ./packages/alice {
+            pkgs = pkgs // { nix = cleanupMockNix; };
+            workspacesModule = ./modules/workspaces.nix;
+          };
+
+          cleanupCheckInputs = [
+            cleanupFull cleanupReduced cleanupDisabled cleanupNoRecord
+            cleanupAdoptA cleanupEmptyB
+            pkgs.gnugrep pkgs.gawk pkgs.coreutils
+          ];
+
         in
         {
           # ------------------------------------------------------------------
@@ -1274,6 +1346,239 @@
                 --expect-path "$TMPDIR/clinotes-root/detail/d1.md"
               touch $out
             '';
+
+          # ------------------------------------------------------------------
+          # cleanup-removes-orphans
+          #
+          # Provision configuration A, then switch the same target to the
+          # reduced configuration B: A-only assets are removed, B's assets and
+          # the shared asset remain, and the lock names B.
+          # ------------------------------------------------------------------
+          cleanup-removes-orphans = pkgs.runCommand "cleanup-removes-orphans" {
+            nativeBuildInputs = cleanupCheckInputs;
+          } ''
+            set -euo pipefail
+            target=$(mktemp -d)
+            workspace-cleanup-full "$target" > /dev/null
+            test -f "$target/drop.txt"
+            test -f "$target/.bob/rules/drop.md"
+            test -f "$target/.bob/skills/old-skill/SKILL.md"
+            test -f "$target/.bob/mcp.json"
+            test -L "$target/.local/bin/rg"
+            workspace-cleanup-reduced "$target" > /dev/null
+            test -f "$target/keep.txt"
+            test -f "$target/.bob/rules/keep.md"
+            test ! -e "$target/drop.txt"
+            test ! -e "$target/.bob/rules/drop.md"
+            test ! -e "$target/.bob/skills/old-skill"
+            test ! -e "$target/.bob/skills"
+            test ! -e "$target/.bob/mcp.json"
+            test ! -e "$target/.local/bin/rg"
+            test "$(awk -F'\t' '$1=="workspace"{print $2}' "$target/.alice/workspace.lock")" = "cleanup-reduced"
+            echo "PASS: cleanup-removes-orphans verified"
+            touch $out
+          '';
+
+          # ------------------------------------------------------------------
+          # cleanup-preserves-modified
+          # ------------------------------------------------------------------
+          cleanup-preserves-modified = pkgs.runCommand "cleanup-preserves-modified" {
+            nativeBuildInputs = cleanupCheckInputs;
+          } ''
+            set -euo pipefail
+            target=$(mktemp -d)
+            workspace-cleanup-full "$target" > /dev/null
+            printf 'user change\n' >> "$target/drop.txt"
+            log="$(workspace-cleanup-reduced "$target" 2>&1)"
+            test -f "$target/drop.txt"
+            printf '%s' "$log" | grep -q 'preserved modified orphan: drop.txt'
+            workspace-cleanup-reduced --force "$target" > /dev/null
+            test ! -e "$target/drop.txt"
+            echo "PASS: cleanup-preserves-modified verified"
+            touch $out
+          '';
+
+          # ------------------------------------------------------------------
+          # cleanup-baseline-adoption
+          # ------------------------------------------------------------------
+          cleanup-baseline-adoption = pkgs.runCommand "cleanup-baseline-adoption" {
+            nativeBuildInputs = cleanupCheckInputs;
+          } ''
+            set -euo pipefail
+            target=$(mktemp -d)
+            printf 'user owned\n' > "$target/adopted.txt"
+            log="$(workspace-cleanup-adopt-a "$target" 2>&1)"
+            printf '%s' "$log" | grep -q 'recording baseline'
+            test "$(awk -F'\t' '$1=="file" && $2=="adopted.txt"{print $4}' "$target/.alice/workspace.lock")" = "A"
+            test "$(awk -F'\t' '$1=="file" && $2=="created.txt"{print $4}' "$target/.alice/workspace.lock")" = "-"
+            log2="$(workspace-cleanup-empty-b "$target" 2>&1)"
+            test -f "$target/adopted.txt"
+            test ! -e "$target/created.txt"
+            printf '%s' "$log2" | grep -q 'preserved adopted orphan: adopted.txt'
+            workspace-cleanup-empty-b --force "$target" > /dev/null
+            test ! -e "$target/adopted.txt"
+            echo "PASS: cleanup-baseline-adoption verified"
+            touch $out
+          '';
+
+          # ------------------------------------------------------------------
+          # cleanup-dry-run
+          # ------------------------------------------------------------------
+          cleanup-dry-run = pkgs.runCommand "cleanup-dry-run" {
+            nativeBuildInputs = cleanupCheckInputs;
+          } ''
+            set -euo pipefail
+            target=$(mktemp -d)
+            workspace-cleanup-full "$target" > /dev/null
+            before="$(cat "$target/.alice/workspace.lock")"
+            gi_before="$(cat "$target/.gitignore")"
+            log="$(workspace-cleanup-reduced --dry-run "$target" 2>&1)"
+            printf '%s' "$log" | grep -q 'would remove drop.txt'
+            test -f "$target/drop.txt"
+            test "$(cat "$target/.alice/workspace.lock")" = "$before"
+            test "$(cat "$target/.gitignore")" = "$gi_before"
+            echo "PASS: cleanup-dry-run verified"
+            touch $out
+          '';
+
+          # ------------------------------------------------------------------
+          # cleanup-opt-outs
+          # ------------------------------------------------------------------
+          cleanup-opt-outs = pkgs.runCommand "cleanup-opt-outs" {
+            nativeBuildInputs = cleanupCheckInputs;
+          } ''
+            set -euo pipefail
+            target=$(mktemp -d)
+            workspace-cleanup-full "$target" > /dev/null
+            workspace-cleanup-reduced --no-clean "$target" > /dev/null
+            test -f "$target/drop.txt"
+            test "$(awk -F'\t' '$1=="workspace"{print $2}' "$target/.alice/workspace.lock")" = "cleanup-reduced"
+
+            target2=$(mktemp -d)
+            workspace-cleanup-full "$target2" > /dev/null
+            workspace-cleanup-disabled "$target2" > /dev/null
+            test -f "$target2/drop.txt"
+            test "$(awk -F'\t' '$1=="workspace"{print $2}' "$target2/.alice/workspace.lock")" = "cleanup-disabled"
+
+            target3=$(mktemp -d)
+            workspace-cleanup-full "$target3" > /dev/null
+            log="$(workspace-cleanup-norecord "$target3" 2>&1)"
+            test -f "$target3/drop.txt"
+            test ! -e "$target3/.alice/workspace.lock"
+            printf '%s' "$log" | grep -q 'recording disabled'
+            echo "PASS: cleanup-opt-outs verified"
+            touch $out
+          '';
+
+          # ------------------------------------------------------------------
+          # cleanup-unmanaged-and-gitignore
+          # ------------------------------------------------------------------
+          cleanup-unmanaged-and-gitignore = pkgs.runCommand "cleanup-unmanaged-and-gitignore" {
+            nativeBuildInputs = cleanupCheckInputs;
+          } ''
+            set -euo pipefail
+            target=$(mktemp -d)
+            workspace-cleanup-full "$target" > /dev/null
+            mkdir -p "$target/.bob/rules"
+            printf 'hand written\n' > "$target/.bob/rules/hand.md"
+            printf 'hand written\n' > "$target/.bob/skills/old-skill/user.md"
+            printf 'user-ignore-line\n' >> "$target/.gitignore"
+            workspace-cleanup-reduced "$target" > /dev/null
+            test -f "$target/.bob/rules/hand.md"
+            test -f "$target/.bob/skills/old-skill/user.md"
+            test ! -e "$target/.bob/skills/old-skill/SKILL.md"
+            test -f "$target/.gitignore"
+            grep -qxF 'user-ignore-line' "$target/.gitignore"
+            ! grep -qxF 'drop.txt' "$target/.gitignore"
+            ! grep -qxF '.bob/rules/drop.md' "$target/.gitignore"
+            echo "PASS: cleanup-unmanaged-and-gitignore verified"
+            touch $out
+          '';
+
+          # ------------------------------------------------------------------
+          # cleanup-symlinks
+          # ------------------------------------------------------------------
+          cleanup-symlinks = pkgs.runCommand "cleanup-symlinks" {
+            nativeBuildInputs = cleanupCheckInputs;
+          } ''
+            set -euo pipefail
+            target=$(mktemp -d)
+            workspace-cleanup-full "$target" > /dev/null
+            ln -s ../keep.txt "$target/.local/bin/usertool"
+            workspace-cleanup-reduced "$target" > /dev/null
+            test ! -e "$target/.local/bin/rg"
+            test -L "$target/.local/bin/usertool"
+            echo "PASS: cleanup-symlinks verified"
+            touch $out
+          '';
+
+          # ------------------------------------------------------------------
+          # cleanup-lock-self-ignore
+          # ------------------------------------------------------------------
+          cleanup-lock-self-ignore = pkgs.runCommand "cleanup-lock-self-ignore" {
+            nativeBuildInputs = cleanupCheckInputs;
+          } ''
+            set -euo pipefail
+            target=$(mktemp -d)
+            workspace-cleanup-full "$target" > /dev/null
+            test -f "$target/.alice/workspace.lock"
+            grep -q 'alice-workspace-lock' "$target/.alice/workspace.lock"
+            grep -qxF '.alice/workspace.lock' "$target/.gitignore"
+            echo "PASS: cleanup-lock-self-ignore verified"
+            touch $out
+          '';
+
+          # ------------------------------------------------------------------
+          # cleanup-lock-determinism
+          #
+          # The lock is pure state of the target directory: provisioning the
+          # same configuration twice — and through both public APIs
+          # (mkWorkspaceConfig .provision and the legacy mkWorkspace) —
+          # produces byte-identical trees, .alice/workspace.lock included.
+          # ------------------------------------------------------------------
+          cleanup-lock-determinism =
+            let
+              provDrv = self.packages.${system}.workspace-sample-workspace;
+              legacyDrv = mkEngine {} "sample-workspace" ./examples/sample-workspace/default.nix;
+            in pkgs.runCommand "cleanup-lock-determinism" {
+              nativeBuildInputs = [ pkgs.diffutils ];
+            } ''
+              set -euo pipefail
+              t1=$(mktemp -d)
+              t2=$(mktemp -d)
+              t3=$(mktemp -d)
+              "${provDrv}/bin/workspace-sample-workspace" "$t1" > /dev/null
+              "${provDrv}/bin/workspace-sample-workspace" "$t2" > /dev/null
+              "${legacyDrv}/bin/workspace-sample-workspace" "$t3" > /dev/null
+              test -f "$t1/.alice/workspace.lock"
+              diff -r "$t1" "$t2" > /dev/null
+              diff -r "$t1" "$t3" > /dev/null
+              echo "PASS: cleanup-lock-determinism verified"
+              touch $out
+            '';
+
+          # ------------------------------------------------------------------
+          # alice-clean-cli
+          # ------------------------------------------------------------------
+          alice-clean-cli = pkgs.runCommand "alice-clean-cli" {
+            nativeBuildInputs = [ aliceWithMockNix pkgs.gnugrep pkgs.coreutils ];
+          } ''
+            set -euo pipefail
+            work=$(mktemp -d)
+            mkdir -p "$work/target" "$work/result/bin"
+            printf '%s\n' '{ pkgs, ... }: { workspaces."cli-ws" = { }; }' > "$work/ws.nix"
+            printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$*" > "$CLEAN_LOG"' > "$work/result/bin/workspace-cli-ws"
+            chmod +x "$work/result/bin/workspace-cli-ws"
+            export FAKE_RESULT="$work/result"
+            export CLEAN_LOG="$work/clean.log"
+            alice clean --file "$work/ws.nix" --target "$work/target" --name cli-ws --dry-run --force
+            grep -q -- '--clean-only' "$CLEAN_LOG"
+            grep -q -- '--dry-run' "$CLEAN_LOG"
+            grep -q -- '--force' "$CLEAN_LOG"
+            grep -q -- "$work/target" "$CLEAN_LOG"
+            echo "PASS: alice-clean-cli verified"
+            touch $out
+          '';
         }
       );
 

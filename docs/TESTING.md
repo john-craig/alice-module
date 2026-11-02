@@ -29,6 +29,48 @@ Exit code: 0
 
 ---
 
+## Cleanup reconciliation checks
+
+The cleanup behavior (deployed-state lock + orphan removal on
+`alice switch`) is exercised by a family of checks that run as part of
+TEST 1. Each check provisions temporary directories by switching one target
+between two test configurations — `cleanup-full` (files, rules, skills, MCP
+config, a package link) and `cleanup-reduced` (a subset) — and asserts the
+resulting tree and `.alice/workspace.lock`.
+
+**Intent.** The safety model under test:
+
+- assets the new configuration no longer declares are removed, together
+  with the `.gitignore` lines alice wrote for them;
+- files the user modified since provisioning, files that pre-existed
+  before alice first wrote them (*adopted*, flagged `A` in the lock), and
+  anything alice never recorded are never removed without `--force`;
+- preserved orphans stay recorded in the lock so a later `--force` run
+  (or `alice clean`) can still reconcile them — the lock describes the
+  deployed tree, not just the desired one;
+- the lock is deterministic and self-ignored.
+
+Run one check in isolation (rebuild log on stdout):
+
+```bash
+nix build -L --no-link .#checks.x86_64-linux.cleanup-preserves-modified
+```
+
+| Check | Scenario | Passes when |
+|---|---|---|
+| `cleanup-removes-orphans` | switch `cleanup-full` → `cleanup-reduced` | dropped assets are gone, kept assets remain, lock names `cleanup-reduced` |
+| `cleanup-preserves-modified` | modify a file, then switch to the reduced config | the modified orphan survives with a `preserved modified orphan` warning; a second switch with `--force` removes it |
+| `cleanup-baseline-adoption` | pre-create a file alice will overwrite, then switch to an empty config | the file is flagged `A` in the baseline lock, preserved as an orphan, and removed by `--force` |
+| `cleanup-dry-run` | switch with `--dry-run` | `would remove …` is printed; tree and lock are byte-identical afterwards |
+| `cleanup-opt-outs` | `--no-clean`, `cleanup.enable = false`, `cleanup.record = false` | the first two keep orphans while updating the lock; the last writes no lock at all |
+| `cleanup-unmanaged-and-gitignore` | add unmanaged files and a user `.gitignore` line, then switch | unmanaged content survives; alice-owned lines are pruned, the user line stays |
+| `cleanup-symlinks` | add a user link in `.local/bin/`, then switch | the orphaned package link is removed, the user link stays |
+| `cleanup-lock-self-ignore` | provision once | `.alice/workspace.lock` exists, is versioned, and is listed in `.gitignore` |
+| `cleanup-lock-determinism` | provision the same config twice and via both APIs (`mkWorkspaceConfig .provision` and `mkWorkspace`) | the three target trees, lock included, are byte-identical (`diff -r`) |
+| `alice-clean-cli` | `alice clean --dry-run --force` against a mocked `nix` | the provisioning script is invoked with `--clean-only --dry-run --force <target>` |
+
+---
+
 ## Docker tests
 
 Tests covering Docker image build and runtime (Tests 2–9) have moved to
