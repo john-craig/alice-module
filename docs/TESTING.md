@@ -41,7 +41,7 @@ resulting tree and `.alice/workspace.lock`.
 **Intent.** The safety model under test:
 
 - assets the new configuration no longer declares are removed, together
-  with the `.gitignore` lines alice wrote for them;
+  with their lines in alice's ignore file (`.alice/.gitignore`);
 - files the user modified since provisioning, files that pre-existed
   before alice first wrote them (*adopted*, flagged `A` in the lock), and
   anything alice never recorded are never removed without `--force`;
@@ -61,12 +61,17 @@ nix build -L --no-link .#checks.x86_64-linux.cleanup-preserves-modified
 | `cleanup-removes-orphans` | switch `cleanup-full` → `cleanup-reduced` | dropped assets are gone, kept assets remain, lock names `cleanup-reduced` |
 | `cleanup-preserves-modified` | modify a file, then switch to the reduced config | the modified orphan survives with a `preserved modified orphan` warning; a second switch with `--force` removes it |
 | `cleanup-baseline-adoption` | pre-create a file alice will overwrite, then switch to an empty config | the file is flagged `A` in the baseline lock, preserved as an orphan, and removed by `--force` |
-| `cleanup-dry-run` | switch with `--dry-run` | `would remove …` is printed; tree and lock are byte-identical afterwards |
+| `cleanup-dry-run` | switch with `--dry-run` | `would remove …` is printed; tree, lock, and ignore file are byte-identical afterwards |
 | `cleanup-opt-outs` | `--no-clean`, `cleanup.enable = false`, `cleanup.record = false` | the first two keep orphans while updating the lock; the last writes no lock at all |
-| `cleanup-unmanaged-and-gitignore` | add unmanaged files and a user `.gitignore` line, then switch | unmanaged content survives; alice-owned lines are pruned, the user line stays |
+| `cleanup-unmanaged-and-gitignore` | add unmanaged files and a user `.gitignore` line, then switch | unmanaged content survives; the root `.gitignore` is byte-identical, removed assets drop their `.alice/.gitignore` lines |
 | `cleanup-symlinks` | add a user link in `.local/bin/`, then switch | the orphaned package link is removed, the user link stays |
-| `cleanup-lock-self-ignore` | provision once | `.alice/workspace.lock` exists, is versioned, and is listed in `.gitignore` |
+| `cleanup-lock-self-ignore` | provision once | `.alice/workspace.lock` exists, is versioned, and both it and `.alice/.gitignore` are listed in the ignore file |
 | `cleanup-lock-determinism` | provision the same config twice and via both APIs (`mkWorkspaceConfig .provision` and `mkWorkspace`) | the three target trees, lock included, are byte-identical (`diff -r`) |
+| `ignore-file-provisions` | provision into a real git repository | no root `.gitignore` is created, `core.excludesFile` points at `.alice/.gitignore`, and every line is honored by `git check-ignore` from the root and a subdirectory |
+| `ignore-file-migration` | recreate a legacy deployment (alice lines in the root `.gitignore`), then switch | exactly the recorded lines leave the root file, user lines survive, the dedicated file and configuration take over, a second run is a no-op |
+| `ignore-file-non-repo` | provision outside any git repository | the ignore file is maintained, an informational note replaces repository configuration |
+| `ignore-file-symlinks` | provision with a package, then switch to a config without it | the `.local/bin/` link is ignored while deployed and its line disappears with the link |
+| `ignore-file-determinism` | provision twice; `--dry-run` on fresh and legacy targets | ignore files are byte-identical; dry-run reports the rewrite and configuration without performing either |
 | `alice-clean-cli` | `alice clean --dry-run --force` against a mocked `nix` | the provisioning script is invoked with `--clean-only --dry-run --force <target>` |
 
 ---

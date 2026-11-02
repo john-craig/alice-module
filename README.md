@@ -173,7 +173,7 @@ link.
 | `--native` | | Force `workspace.native = true`, overriding the module declaration. |
 | `--no-native` | | Force `workspace.native = false`, overriding the module declaration. |
 | `--host-binaries <file>` | | Path to the host binaries manifest. Defaults to `.alice/host-binaries` in the target directory. |
-| `--dry-run` | | Show planned writes, links, and removals; change nothing (the lock and `.gitignore` are left untouched). |
+| `--dry-run` | | Show planned writes, links, and removals; change nothing (the lock, ignore file, and repository configuration are left untouched). |
 | `--force` | | Also remove adopted or user-modified orphans that cleanup would otherwise preserve. |
 | `--no-clean` | | Keep orphans for this run; still provision and update the lock. |
 | `--clean` | | Enable cleanup even when the workspace sets `workspace.cleanup.enable = false`. |
@@ -185,16 +185,34 @@ Provisioning is not just additive.  Every run records what it deployed into a
 single lock file at `<target>/.alice/workspace.lock` — one entry per asset with
 its target-relative path, kind (file, directory, or symlink), a content
 fingerprint (SHA-256 of file contents, or the link target for symlinks), an
-adoption flag, and the `.gitignore` lines alice owns.  A header names the
+adoption flag, and the ignore lines alice owns.  A header names the
 workspace configuration that produced the lock.  The lock is deterministic
 (same configuration + same target state ⇒ same lock), replaced atomically, and
-its own path is appended to the target's `.gitignore`.
+its own path is listed in alice's ignore file.
+
+**Alice's ignore file.**  Every asset alice creates is ignored through a
+dedicated, alice-owned file at `<target>/.alice/.gitignore` — the target's
+root `.gitignore` is never created or modified and stays entirely yours.
+The file is rewritten deterministically on every run: one line per
+provisioned file, one per `.local/bin` package link, the lock's path, and
+the file's own path (entries with `dontIgnore = true` are skipped).
+Because a `.gitignore` inside `.alice/` only covers paths under `.alice/`,
+alice activates the file by setting the repository's `core.excludesFile`
+to `.alice/.gitignore` — relative when the target is the repository top
+level, absolute when it sits below it.  Targets outside a git repository
+get the file but no configuration (a note is printed).  The file is fully
+alice-owned: hand edits are overwritten on the next run, so keep personal
+rules in the root `.gitignore`; use `git add -f .alice/.gitignore` if you
+want alice's rules shared with the repository.  Targets deployed by older
+alice versions — ignore lines in the root `.gitignore` — migrate
+automatically: the next run removes exactly the lines the lock records
+and maintains them in `.alice/.gitignore` from then on.
 
 **Switching configurations.**  When a switch runs against a target that
 already has a lock, alice diffs the lock against the newly evaluated
 configuration and removes assets the new configuration no longer declares:
 files, symlinks, package links in `.local/bin/`, directories that become
-empty, and the `.gitignore` lines alice wrote for them.  Content alice did not
+empty, and their lines in alice's ignore file.  Content alice did not
 record is never touched, and a directory holding any unmanaged entry is left
 in place.
 
@@ -212,8 +230,8 @@ alice switch --force
 ```
 
 **Preview.**  `--dry-run` prints the planned writes, links, and removals and
-changes nothing — the lock, `.gitignore`, and target tree are left as they
-are.
+changes nothing — the lock, ignore file, repository configuration, and target
+tree are left as they are.
 
 **Opting out.**  Cleanup can be disabled per run or per workspace:
 
@@ -298,6 +316,7 @@ examples/
 .alice/
   workspace.nix                  This repo's own workspace (registers clinotes for OpenCode)
   workspace.lock                 Deployed-state lock written by provisioning (gitignored)
+  .gitignore                     Alice-owned ignore file listing every provisioned asset
 AGENTS.md                        Standing instructions for coding agents (dev shell, memory)
 .envrc                           direnv entry point (`use flake`)
 ```
@@ -418,15 +437,30 @@ assert the resulting tree and lock:
   and `workspace.cleanup.record = false` each leave orphans in place (and
   the last removes the lock entirely).
 - **`cleanup-unmanaged-and-gitignore`** — unmanaged files and directories
-  survive cleanup; alice-owned `.gitignore` lines are pruned with their
-  assets while user-written lines stay.
+  survive cleanup; the root `.gitignore` is left byte-identical while
+  removed assets drop their lines in `.alice/.gitignore`.
 - **`cleanup-symlinks`** — orphaned package links are removed, unmanaged
   links in `.local/bin/` are preserved.
-- **`cleanup-lock-self-ignore`** — the lock exists, is versioned, and is
-  ignored via the target's `.gitignore`.
+- **`cleanup-lock-self-ignore`** — the lock exists, is versioned, and both
+  it and the ignore file are listed in `.alice/.gitignore`.
 - **`cleanup-lock-determinism`** — provisioning the same configuration
   twice, and through both `mkWorkspaceConfig .provision` and the legacy
   `mkWorkspace`, yields byte-identical target trees including the lock.
+- **`ignore-file-provisions`** — provisioning into a git repository never
+  creates the root `.gitignore`, sets `core.excludesFile` to the relative
+  `.alice/.gitignore`, and every line is honored by `git check-ignore`
+  from the repository root and from a subdirectory.
+- **`ignore-file-migration`** — a legacy deployment (alice lines in the
+  root `.gitignore`) migrates on the next run: exactly the recorded lines
+  leave the root file, user lines survive, and a second run is a no-op.
+- **`ignore-file-non-repo`** — a target outside any git repository gets
+  the maintained ignore file and an informational note instead of
+  repository configuration.
+- **`ignore-file-symlinks`** — package links in `.local/bin/` are ignored
+  while deployed and their lines disappear with the link.
+- **`ignore-file-determinism`** — the ignore file is byte-identical across
+  targets, and `--dry-run` reports the rewrite and configuration without
+  performing either (fresh and legacy targets).
 - **`alice-clean-cli`** — `alice clean` resolves the workspace and invokes
   the provisioning script with `--clean-only` plus the forwarded
   `--dry-run`/`--force` flags (against a mocked `nix`).
@@ -692,8 +726,8 @@ Notes:
 
 #### Shared behaviors
 
-- **Auto-`.gitignore`**: like every file the module writes, harness files are
-  appended to the workspace `.gitignore` unless the entry sets
+- **Auto-ignore**: like every file the module writes, harness files are
+  listed in alice's ignore file (`.alice/.gitignore`) unless the entry sets
   `dontIgnore = true`. For concatenated files (`AGENTS.md`, `.hermes.md`),
   the file is ignored only when **every** contributing fragment has
   `dontIgnore = false` — set `dontIgnore = true` on any fragment to keep the
@@ -786,7 +820,7 @@ impossible because nothing records what alice deployed.
 |---|---|---|---|
 | `text` | `lines` or `null` | `null` | Inline text content. |
 | `source` | `path` or `null` | `null` | Nix path (file or directory) to copy into the target. |
-| `dontIgnore` | `bool` | `false` | When `true`, this file is **not** appended to the workspace `.gitignore`. By default every file written by the module is added to `.gitignore`. |
+| `dontIgnore` | `bool` | `false` | When `true`, this file is **not** listed in alice's ignore file (`.alice/.gitignore`). By default every file written by the module is ignored there. |
 
 A plain string is automatically coerced to `{ text = "…"; }`.
 
@@ -838,10 +872,10 @@ script has two Nix expression files baked in at build time:
    `--arg` / `--argstr`, keeping the expression file itself static.
 
 3. **Provision** — the resulting `workspace-<name>` script is executed against
-   the target directory.  It writes the declared assets, updates the
-   `.gitignore`, reconciles the deployed state against
-   `.alice/workspace.lock` (removing orphans, preserving adopted or modified
-   files), and rewrites the lock — see
+   the target directory.  It writes the declared assets, rewrites
+   `.alice/.gitignore` and activates it via `core.excludesFile`, reconciles
+   the deployed state against `.alice/workspace.lock` (removing orphans,
+   preserving adopted or modified files), and rewrites the lock — see
    [Cleaning up removed assets](#cleaning-up-removed-assets).
 
 This is the same evaluation model as `home-manager switch`: the host's Nix

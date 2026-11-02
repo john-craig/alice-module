@@ -486,6 +486,10 @@
             pkgs.gnugrep pkgs.gawk pkgs.coreutils
           ];
 
+          # Checks that exercise the ignore file against a real git
+          # repository need git and a hermetic config environment.
+          ignoreCheckInputs = cleanupCheckInputs ++ [ pkgs.git ];
+
         in
         {
           # ------------------------------------------------------------------
@@ -1392,8 +1396,10 @@
             log="$(workspace-cleanup-reduced "$target" 2>&1)"
             test -f "$target/drop.txt"
             printf '%s' "$log" | grep -q 'preserved modified orphan: drop.txt'
+            grep -qxF 'drop.txt' "$target/.alice/.gitignore"
             workspace-cleanup-reduced --force "$target" > /dev/null
             test ! -e "$target/drop.txt"
+            ! grep -qxF 'drop.txt' "$target/.alice/.gitignore"
             echo "PASS: cleanup-preserves-modified verified"
             touch $out
           '';
@@ -1431,12 +1437,15 @@
             target=$(mktemp -d)
             workspace-cleanup-full "$target" > /dev/null
             before="$(cat "$target/.alice/workspace.lock")"
-            gi_before="$(cat "$target/.gitignore")"
+            ig_before="$(cat "$target/.alice/.gitignore")"
+            test ! -e "$target/.gitignore"
             log="$(workspace-cleanup-reduced --dry-run "$target" 2>&1)"
             printf '%s' "$log" | grep -q 'would remove drop.txt'
+            printf '%s' "$log" | grep -q 'would update .alice/.gitignore'
             test -f "$target/drop.txt"
             test "$(cat "$target/.alice/workspace.lock")" = "$before"
-            test "$(cat "$target/.gitignore")" = "$gi_before"
+            test "$(cat "$target/.alice/.gitignore")" = "$ig_before"
+            test ! -e "$target/.gitignore"
             echo "PASS: cleanup-dry-run verified"
             touch $out
           '';
@@ -1452,12 +1461,14 @@
             workspace-cleanup-full "$target" > /dev/null
             workspace-cleanup-reduced --no-clean "$target" > /dev/null
             test -f "$target/drop.txt"
+            grep -qxF 'drop.txt' "$target/.alice/.gitignore"
             test "$(awk -F'\t' '$1=="workspace"{print $2}' "$target/.alice/workspace.lock")" = "cleanup-reduced"
 
             target2=$(mktemp -d)
             workspace-cleanup-full "$target2" > /dev/null
             workspace-cleanup-disabled "$target2" > /dev/null
             test -f "$target2/drop.txt"
+            grep -qxF 'drop.txt' "$target2/.alice/.gitignore"
             test "$(awk -F'\t' '$1=="workspace"{print $2}' "$target2/.alice/workspace.lock")" = "cleanup-disabled"
 
             target3=$(mktemp -d)
@@ -1465,6 +1476,9 @@
             log="$(workspace-cleanup-norecord "$target3" 2>&1)"
             test -f "$target3/drop.txt"
             test ! -e "$target3/.alice/workspace.lock"
+            test -f "$target3/.alice/.gitignore"
+            grep -qxF 'drop.txt' "$target3/.alice/.gitignore"
+            ! grep -qxF '.alice/workspace.lock' "$target3/.alice/.gitignore"
             printf '%s' "$log" | grep -q 'recording disabled'
             echo "PASS: cleanup-opt-outs verified"
             touch $out
@@ -1482,15 +1496,17 @@
             mkdir -p "$target/.bob/rules"
             printf 'hand written\n' > "$target/.bob/rules/hand.md"
             printf 'hand written\n' > "$target/.bob/skills/old-skill/user.md"
-            printf 'user-ignore-line\n' >> "$target/.gitignore"
+            printf 'user-ignore-line\n' > "$target/.gitignore"
+            root_before="$(cat "$target/.gitignore")"
             workspace-cleanup-reduced "$target" > /dev/null
             test -f "$target/.bob/rules/hand.md"
             test -f "$target/.bob/skills/old-skill/user.md"
             test ! -e "$target/.bob/skills/old-skill/SKILL.md"
-            test -f "$target/.gitignore"
-            grep -qxF 'user-ignore-line' "$target/.gitignore"
-            ! grep -qxF 'drop.txt' "$target/.gitignore"
-            ! grep -qxF '.bob/rules/drop.md' "$target/.gitignore"
+            test "$(cat "$target/.gitignore")" = "$root_before"
+            grep -qxF 'keep.txt' "$target/.alice/.gitignore"
+            grep -qxF '.bob/rules/keep.md' "$target/.alice/.gitignore"
+            ! grep -qxF 'drop.txt' "$target/.alice/.gitignore"
+            ! grep -qxF '.bob/rules/drop.md' "$target/.alice/.gitignore"
             echo "PASS: cleanup-unmanaged-and-gitignore verified"
             touch $out
           '';
@@ -1508,6 +1524,7 @@
             workspace-cleanup-reduced "$target" > /dev/null
             test ! -e "$target/.local/bin/rg"
             test -L "$target/.local/bin/usertool"
+            ! grep -qxF '.local/bin/rg' "$target/.alice/.gitignore"
             echo "PASS: cleanup-symlinks verified"
             touch $out
           '';
@@ -1523,7 +1540,9 @@
             workspace-cleanup-full "$target" > /dev/null
             test -f "$target/.alice/workspace.lock"
             grep -q 'alice-workspace-lock' "$target/.alice/workspace.lock"
-            grep -qxF '.alice/workspace.lock' "$target/.gitignore"
+            grep -qxF '.alice/workspace.lock' "$target/.alice/.gitignore"
+            grep -qxF '.alice/.gitignore' "$target/.alice/.gitignore"
+            test ! -e "$target/.gitignore"
             echo "PASS: cleanup-lock-self-ignore verified"
             touch $out
           '';
@@ -1556,6 +1575,186 @@
               echo "PASS: cleanup-lock-determinism verified"
               touch $out
             '';
+
+          # ------------------------------------------------------------------
+          # ignore-file-provisions
+          #
+          # Provisioning into a real git repository: the root .gitignore is
+          # never created, core.excludesFile points at the relative
+          # .alice/.gitignore, and every line is honored by check-ignore —
+          # from the repository root and from a nested subdirectory (which
+          # pins git's top-level-relative resolution of a relative
+          # excludesFile).
+          # ------------------------------------------------------------------
+          ignore-file-provisions = pkgs.runCommand "ignore-file-provisions" {
+            nativeBuildInputs = ignoreCheckInputs;
+          } ''
+            set -euo pipefail
+            export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+            target=$(mktemp -d)
+            git -C "$target" -c init.defaultBranch=main init -q
+            workspace-cleanup-full "$target" > /dev/null
+            test ! -e "$target/.gitignore"
+            test "$(git -C "$target" config core.excludesFile)" = ".alice/.gitignore"
+            grep -qxF '.alice/.gitignore' "$target/.alice/.gitignore"
+            grep -qxF '.alice/workspace.lock' "$target/.alice/.gitignore"
+            grep -qxF 'keep.txt' "$target/.alice/.gitignore"
+            grep -qxF '.bob/mcp.json' "$target/.alice/.gitignore"
+            grep -qxF '.local/bin/rg' "$target/.alice/.gitignore"
+            git -C "$target" check-ignore -q keep.txt
+            git -C "$target" check-ignore -q .bob/rules/keep.md
+            git -C "$target" check-ignore -q .local/bin/rg
+            git -C "$target" check-ignore -q .alice/workspace.lock
+            ( cd "$target/.bob" \
+              && git check-ignore -q "$target/keep.txt" \
+              && git check-ignore -q "$target/.local/bin/rg" )
+            echo "PASS: ignore-file-provisions verified"
+            touch $out
+          '';
+
+          # ------------------------------------------------------------------
+          # ignore-file-migration
+          #
+          # A legacy deployment (ignore lines in the root .gitignore,
+          # recorded by the lock) migrates on the next run: exactly the
+          # recorded lines plus the lock self-ignore line leave the root
+          # file, user lines and the file itself survive, the dedicated
+          # file and repository configuration take over, and a second run
+          # is a no-op.
+          # ------------------------------------------------------------------
+          ignore-file-migration = pkgs.runCommand "ignore-file-migration" {
+            nativeBuildInputs = ignoreCheckInputs;
+          } ''
+            set -euo pipefail
+            export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+            target=$(mktemp -d)
+            git -C "$target" -c init.defaultBranch=main init -q
+            workspace-cleanup-full "$target" > /dev/null
+            rm "$target/.alice/.gitignore"
+            git -C "$target" config --unset core.excludesFile
+            {
+              printf '%s\n' 'user-line'
+              printf '%s\n' '.alice/workspace.lock'
+              awk -F'\t' '$1=="gitignore"{print $2}' "$target/.alice/workspace.lock"
+            } > "$target/.gitignore"
+            log="$(workspace-cleanup-reduced "$target" 2>&1)"
+            printf '%s' "$log" | grep -q 'removed .gitignore line: drop.txt'
+            printf '%s' "$log" | grep -q 'removed .gitignore line: .alice/workspace.lock'
+            test "$(cat "$target/.gitignore")" = 'user-line'
+            test -f "$target/.alice/.gitignore"
+            grep -qxF 'keep.txt' "$target/.alice/.gitignore"
+            ! grep -qxF 'drop.txt' "$target/.alice/.gitignore"
+            test "$(git -C "$target" config core.excludesFile)" = ".alice/.gitignore"
+            git -C "$target" check-ignore -q keep.txt
+            workspace-cleanup-reduced "$target" > /dev/null
+            test "$(cat "$target/.gitignore")" = 'user-line'
+            echo "PASS: ignore-file-migration verified"
+            touch $out
+          '';
+
+          # ------------------------------------------------------------------
+          # ignore-file-non-repo
+          #
+          # A target outside any git repository still gets the maintained
+          # ignore file; the repository configuration is skipped with an
+          # informational note and the run succeeds.
+          # ------------------------------------------------------------------
+          ignore-file-non-repo = pkgs.runCommand "ignore-file-non-repo" {
+            nativeBuildInputs = ignoreCheckInputs;
+          } ''
+            set -euo pipefail
+            export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+            target=$(mktemp -d)
+            log="$(workspace-cleanup-full "$target" 2>&1)"
+            printf '%s' "$log" | grep -q 'not inside a git repository'
+            test -f "$target/.alice/.gitignore"
+            grep -qxF 'keep.txt' "$target/.alice/.gitignore"
+            grep -qxF '.alice/.gitignore' "$target/.alice/.gitignore"
+            test ! -e "$target/.gitignore"
+            echo "PASS: ignore-file-non-repo verified"
+            touch $out
+          '';
+
+          # ------------------------------------------------------------------
+          # ignore-file-symlinks
+          #
+          # Package symlinks under .local/bin are alice-created assets and
+          # are ignored: their lines exist while deployed and disappear
+          # with the link.
+          # ------------------------------------------------------------------
+          ignore-file-symlinks = pkgs.runCommand "ignore-file-symlinks" {
+            nativeBuildInputs = ignoreCheckInputs;
+          } ''
+            set -euo pipefail
+            export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+            target=$(mktemp -d)
+            git -C "$target" -c init.defaultBranch=main init -q
+            workspace-cleanup-full "$target" > /dev/null
+            test -L "$target/.local/bin/rg"
+            grep -qxF '.local/bin/rg' "$target/.alice/.gitignore"
+            git -C "$target" check-ignore -q .local/bin/rg
+            workspace-cleanup-reduced "$target" > /dev/null
+            test ! -e "$target/.local/bin/rg"
+            ! grep -qxF '.local/bin/rg' "$target/.alice/.gitignore"
+            echo "PASS: ignore-file-symlinks verified"
+            touch $out
+          '';
+
+          # ------------------------------------------------------------------
+          # ignore-file-determinism
+          #
+          # The ignore file is pure derived state: identical across target
+          # directories, and --dry-run reports the rewrite and the
+          # repository configuration without performing either — on a
+          # fresh target and against a legacy root-.gitignore deployment.
+          # ------------------------------------------------------------------
+          ignore-file-determinism = pkgs.runCommand "ignore-file-determinism" {
+            nativeBuildInputs = ignoreCheckInputs ++ [ pkgs.diffutils ];
+          } ''
+            set -euo pipefail
+            export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+            t1=$(mktemp -d)
+            t2=$(mktemp -d)
+            git -C "$t1" -c init.defaultBranch=main init -q
+            git -C "$t2" -c init.defaultBranch=main init -q
+            workspace-cleanup-full "$t1" > /dev/null
+            workspace-cleanup-full "$t2" > /dev/null
+            cmp "$t1/.alice/.gitignore" "$t2/.alice/.gitignore"
+            t3=$(mktemp -d)
+            git -C "$t3" -c init.defaultBranch=main init -q
+            log="$(workspace-cleanup-full --dry-run "$t3" 2>&1)"
+            printf '%s' "$log" | grep -q 'would update .alice/.gitignore'
+            printf '%s' "$log" | grep -q 'would set core.excludesFile'
+            test ! -e "$t3/.alice"
+            if git -C "$t3" config core.excludesFile > /dev/null 2>&1; then
+              echo "FAIL: dry-run modified repository configuration"
+              exit 1
+            fi
+            test ! -e "$t3/.gitignore"
+            t4=$(mktemp -d)
+            git -C "$t4" -c init.defaultBranch=main init -q
+            workspace-cleanup-full "$t4" > /dev/null
+            rm "$t4/.alice/.gitignore"
+            git -C "$t4" config --unset core.excludesFile
+            {
+              printf '%s\n' 'user-line'
+              printf '%s\n' '.alice/workspace.lock'
+              awk -F'\t' '$1=="gitignore"{print $2}' "$t4/.alice/workspace.lock"
+            } > "$t4/.gitignore"
+            root_before="$(cat "$t4/.gitignore")"
+            log="$(workspace-cleanup-reduced --dry-run "$t4" 2>&1)"
+            printf '%s' "$log" | grep -q 'would remove .gitignore line: drop.txt'
+            printf '%s' "$log" | grep -q 'would update .alice/.gitignore'
+            printf '%s' "$log" | grep -q 'would set core.excludesFile'
+            test "$(cat "$t4/.gitignore")" = "$root_before"
+            test ! -e "$t4/.alice/.gitignore"
+            if git -C "$t4" config core.excludesFile > /dev/null 2>&1; then
+              echo "FAIL: dry-run modified repository configuration"
+              exit 1
+            fi
+            echo "PASS: ignore-file-determinism verified"
+            touch $out
+          '';
 
           # ------------------------------------------------------------------
           # alice-clean-cli

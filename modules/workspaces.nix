@@ -104,8 +104,9 @@ let
         type        = lib.types.bool;
         default     = false;
         description = ''
-          When true, this file is not added to the workspace `.gitignore`.
-          By default every file written by the module is appended to `.gitignore`.
+          When true, this file is not listed in alice's ignore file
+          (`.alice/.gitignore`).  By default every file written by the
+          module is ignored there.
         '';
       };
     };
@@ -395,10 +396,11 @@ let
             default     = true;
             description = ''
               When `true` (the default), provisioning records the deployed
-              workspace in `<target>/.alice/workspace.lock` and appends the lock
-              path to the target `.gitignore`.  Set to `false` to write no lock
-              at all and skip state-based cleanup (useful for packaged images);
-              any existing lock is removed on the next run.
+              workspace in `<target>/.alice/workspace.lock` and lists the lock
+              path in alice's ignore file (`.alice/.gitignore`).  Set to
+              `false` to write no lock at all and skip state-based cleanup
+              (useful for packaged images); any existing lock is removed on
+              the next run.
             '';
           };
         };
@@ -891,8 +893,11 @@ let
         else []
       ) cfg.packages;
 
-      gitignorePaths = lib.filter (p: !(allFiles.${p}.dontIgnore or false))
-                         (lib.attrNames allFiles);
+      # Every alice-created asset that participates in ignoring: file assets
+      # (honoring dontIgnore) plus the .local/bin symlinks from packages.
+      ignorePaths = (lib.filter (p: !(allFiles.${p}.dontIgnore or false))
+                         (lib.attrNames allFiles))
+                    ++ map (l: l.link) linkEntries;
 
       # Direct interpolation (not `toString`) so path values keep their string
       # context: Nix then imports the path into the store as an input of the
@@ -908,8 +913,8 @@ let
       linkEntriesText = lib.concatStringsSep "\n"
         (map (l: "  ${tsv l.link l.target}") linkEntries);
 
-      gitignoreEntriesText = lib.concatStringsSep "\n"
-        (map (p: "  ${lib.escapeShellArg p}") gitignorePaths);
+      ignoreEntriesText = lib.concatStringsSep "\n"
+        (map (p: "  ${lib.escapeShellArg p}") ignorePaths);
 
       cleanDefault  = if cfg.cleanup.enable then "1" else "0";
       recordDefault = if cfg.cleanup.record then "1" else "0";
@@ -926,7 +931,8 @@ let
     builtins.deepSeq checks
     provisionPkgs.writeShellApplication {
       name          = "workspace-${name}";
-      runtimeInputs = [ provisionPkgs.coreutils provisionPkgs.gnugrep ];
+      runtimeInputs = [ provisionPkgs.coreutils provisionPkgs.gnugrep
+                         provisionPkgs.git ];
 
       text = ''
         set -euo pipefail
@@ -1012,7 +1018,8 @@ let
 
         TARGET_DIR="$(cd "$TARGET_DIR" && pwd)"
         LOCK="$TARGET_DIR/$LOCK_REL"
-        GITIGNORE="$TARGET_DIR/.gitignore"
+        ALICE_IGNORE="$TARGET_DIR/.alice/.gitignore"
+        ROOT_GITIGNORE="$TARGET_DIR/.gitignore"
 
         # Effective cleanup: module default, overridden by --clean / --no-clean.
         CLEAN_ACTIVE="$CLEAN_DEFAULT"
@@ -1127,44 +1134,107 @@ let
         ${linkEntriesText}
         )
 
-        GITIGNORE_PATHS=(
-        ${gitignoreEntriesText}
+        IGNORE_PATHS=(
+        ${ignoreEntriesText}
         )
 
-        gitignore_has() {
-          [ -f "$GITIGNORE" ] && grep -qxF "$1" "$GITIGNORE"
-        }
-
-        claim_gitignore() {
-          local p="$1"
-          if gitignore_has "$p"; then
-            if [ -n "''${OLD_GI[$p]+x}" ]; then NEW_GI["$p"]=1; fi
-          else
-            if [ "$DRY_RUN" = "0" ]; then
-              touch "$GITIGNORE"
-              printf '%s\n' "$p" >> "$GITIGNORE"
-              echo "  updated .gitignore"
-            else
-              echo "  would update .gitignore"
+        # Rewrite the dedicated alice-owned ignore file.  A .gitignore inside
+        # .alice/ only covers paths under .alice/, so the file is activated
+        # for the whole working tree by set_repo_config below.  The line set
+        # is every alice-created asset still present that does not opt out:
+        # desired file assets and package links, plus lock-recorded lines
+        # whose asset survived (preserved or deferred orphans), plus the
+        # file itself and — when recording is enabled — the lock.
+        write_ignore_file() {
+          local -a lines=()
+          local p
+          for p in "''${IGNORE_PATHS[@]}"; do
+            is_valid_rel "$p" || continue
+            if [ -e "$TARGET_DIR/$p" ] || [ -L "$TARGET_DIR/$p" ]; then
+              lines+=("$p")
+              NEW_GI["$p"]=1
             fi
-            NEW_GI["$p"]=1
+          done
+          for p in "''${!OLD_GI[@]}"; do
+            if [ -e "$TARGET_DIR/$p" ] || [ -L "$TARGET_DIR/$p" ]; then
+              lines+=("$p")
+              NEW_GI["$p"]=1
+            fi
+          done
+          lines+=(".alice/.gitignore")
+          if [ "$RECORD_DEFAULT" = "1" ]; then
+            lines+=(".alice/workspace.lock")
           fi
-        }
-
-        prune_gitignore() {
-          local p="$1"
-          [ -f "$GITIGNORE" ] || return 0
-          grep -qxF "$p" "$GITIGNORE" || return 0
           if [ "$DRY_RUN" = "1" ]; then
-            echo "  would remove .gitignore line: $p"
+            echo "  would update .alice/.gitignore"
             return 0
           fi
+          mkdir -p "$TARGET_DIR/.alice"
+          local tmp
+          tmp="$(mktemp "$TARGET_DIR/.alice/gitignore.XXXXXX")"
+          printf '%s\n' "''${lines[@]}" | LC_ALL=C sort -u > "$tmp"
+          mv "$tmp" "$ALICE_IGNORE"
+          echo "  updated .alice/.gitignore"
+        }
+
+        # Legacy migration: earlier alice versions appended ignore lines to
+        # the target's root .gitignore.  Ownership moves to .alice/.gitignore
+        # by removing exactly the lines the lock records — plus the lock
+        # self-ignore line alice used to append — leaving every other line
+        # and the file itself untouched.  Exact-line matching makes this
+        # idempotent; on already-migrated targets nothing matches.
+        migrate_root_gitignore() {
+          [ -f "$ROOT_GITIGNORE" ] || return 0
+          local -a to_remove=(".alice/workspace.lock")
+          local p found=0
+          for p in "''${!OLD_GI[@]}"; do to_remove+=("$p"); done
+          for p in "''${to_remove[@]}"; do
+            if grep -qxF "$p" "$ROOT_GITIGNORE"; then
+              if [ "$DRY_RUN" = "1" ]; then
+                echo "  would remove .gitignore line: $p"
+              else
+                echo "  removed .gitignore line: $p"
+              fi
+              found=1
+            fi
+          done
+          if [ "$found" = "0" ]; then return 0; fi
+          if [ "$DRY_RUN" = "1" ]; then return 0; fi
           local tmp
           tmp="$(mktemp)"
-          grep -vxF "$p" "$GITIGNORE" > "$tmp" || true
-          cat "$tmp" > "$GITIGNORE"
+          printf '%s\n' "''${to_remove[@]}" \
+            | grep -vxF -f - "$ROOT_GITIGNORE" > "$tmp" || true
+          cat "$tmp" > "$ROOT_GITIGNORE"
           rm -f "$tmp"
-          echo "  removed .gitignore line: $p"
+        }
+
+        # Point git at the dedicated ignore file so its lines apply to the
+        # whole working tree.  Relative value when the target is the top
+        # level (survives repository relocation); absolute when the target
+        # sits below the top level; informational skip outside a repository.
+        set_repo_config() {
+          local toplevel value cur
+          toplevel="$(git -C "$TARGET_DIR" rev-parse --show-toplevel 2>/dev/null || true)"
+          if [ -z "$toplevel" ]; then
+            echo "alice: note: target is not inside a git repository; skipping ignore configuration"
+            return 0
+          fi
+          if [ "$toplevel" = "$TARGET_DIR" ]; then
+            value=".alice/.gitignore"
+          else
+            value="$ALICE_IGNORE"
+          fi
+          cur="$(git -C "$TARGET_DIR" config core.excludesFile 2>/dev/null || true)"
+          if [ "$cur" = "$value" ]; then return 0; fi
+          if [ -n "$cur" ]; then
+            warn "overriding core.excludesFile (was: $cur)"
+          fi
+          if [ "$DRY_RUN" = "1" ]; then
+            echo "  would set core.excludesFile = $value"
+          else
+            git -C "$TARGET_DIR" config core.excludesFile "$value"
+            echo "  set core.excludesFile = $value"
+          fi
         }
 
         echo "Setting up workspace '${name}' in $TARGET_DIR ..."
@@ -1217,21 +1287,6 @@ let
           done
 
           carry_over_dirs
-
-          for p in "''${GITIGNORE_PATHS[@]}"; do
-            is_valid_rel "$p" || continue
-            claim_gitignore "$p"
-          done
-
-          if [ "$RECORD_DEFAULT" = "1" ] && ! gitignore_has ".alice/workspace.lock"; then
-            if [ "$DRY_RUN" = "0" ]; then
-              touch "$GITIGNORE"
-              printf '%s\n' ".alice/workspace.lock" >> "$GITIGNORE"
-              echo "  updated .gitignore"
-            else
-              echo "  would update .gitignore"
-            fi
-          fi
         fi
 
         # --clean-only: derive the deployed set from the desired set and what
@@ -1264,21 +1319,6 @@ let
           done
 
           carry_over_dirs
-
-          for p in "''${GITIGNORE_PATHS[@]}"; do
-            is_valid_rel "$p" || continue
-            if [ -n "''${OLD_GI[$p]+x}" ]; then NEW_GI["$p"]=1; fi
-          done
-
-          if [ "$RECORD_DEFAULT" = "1" ] && ! gitignore_has ".alice/workspace.lock"; then
-            if [ "$DRY_RUN" = "0" ]; then
-              touch "$GITIGNORE"
-              printf '%s\n' ".alice/workspace.lock" >> "$GITIGNORE"
-              echo "  updated .gitignore"
-            else
-              echo "  would update .gitignore"
-            fi
-          fi
         fi
 
         delete_file_orphan() {
@@ -1380,11 +1420,9 @@ let
               fi
             fi
           done
-          for p in "''${!OLD_GI[@]}"; do
-            if [ -z "''${NEW_GI[$p]+x}" ]; then
-              NEW_GI["$p"]=1
-            fi
-          done
+          # Recorded ignore lines for surviving assets are carried by
+          # write_ignore_file, which unions lock-recorded lines whose asset
+          # still exists.
         }
 
         cleanup_orphans() {
@@ -1402,19 +1440,6 @@ let
 
           for p in "''${file_orphans[@]}"; do delete_file_orphan "$p"; done
           for p in "''${link_orphans[@]}"; do delete_link_orphan "$p"; done
-
-          for p in "''${!OLD_GI[@]}"; do
-            if [ -z "''${NEW_GI[$p]+x}" ]; then
-              if [ -n "''${NEW_KIND[$p]+x}" ]; then
-                # Preserved orphan: the asset is still deployed, so keep
-                # owning its .gitignore line in the new lock.  Only lines
-                # whose asset is actually gone are pruned.
-                NEW_GI["$p"]=1
-              else
-                prune_gitignore "$p"
-              fi
-            fi
-          done
 
           while IFS= read -r entry; do
             [ -z "$entry" ] && continue
@@ -1456,6 +1481,18 @@ let
           else
             echo "alice: no lock found; recording baseline (cleanup begins on the next switch)"
           fi
+        fi
+
+        # Ignore management runs in every mode — provisioning, --clean-only,
+        # and recording-disabled runs all keep alice's assets ignored — and
+        # after cleanup so removed orphans drop out of the line set.
+        if [ "$HAVE_LOCK" = "1" ]; then
+          migrate_root_gitignore
+        fi
+        write_ignore_file
+        set_repo_config
+
+        if [ "$RECORD_DEFAULT" = "1" ]; then
           write_lock
         else
           if [ -f "$LOCK" ]; then

@@ -421,8 +421,8 @@ pkgs.writeShellApplication {
         #   { text = "…"; }              — inline content
         #   { source = /nix/store/path; } — copy a file from the Nix store
         #
-        # Set dontIgnore = true to keep a file tracked in git rather than
-        # appending it to .gitignore automatically.
+        # Set dontIgnore = true to keep a file trackable in git rather than
+        # ignoring it in .alice/.gitignore automatically.
         # -----------------------------------------------------------------------
         # workspace.file."README.md" = {
         #   dontIgnore = true;
