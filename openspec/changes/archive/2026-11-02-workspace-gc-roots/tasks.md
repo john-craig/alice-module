@@ -17,8 +17,8 @@
 
 ## 3. Documentation
 
-- [ ] 3.1 Update `README.md`: add a "Garbage collection safety" subsection under the workspace-behavior documentation (what is rooted and why the script output covers it, self-cleaning lifecycle, the move caveat, the string-context caveat for MCP commands with a `builtins.toString` warning); add `.alice/gcroot` to the repository layout listing; mention the root in the switch-internals provision step.
-- [ ] 3.2 Update `docs/TESTING.md` with the new checks, their intent, and the mock-`nix-store` mechanism; verify the documented check names match the implemented ones.
+- [x] 3.1 Update `README.md`: add a "Garbage collection safety" subsection under the workspace-behavior documentation (what is rooted and why the script output covers it, self-cleaning lifecycle, the move caveat, the string-context caveat for MCP commands with a `builtins.toString` warning); add `.alice/gcroot` to the repository layout listing; mention the root in the switch-internals provision step.
+- [x] 3.2 Update `docs/TESTING.md` with the new checks, their intent, and the mock-`nix-store` mechanism; verify the documented check names match the implemented ones.
 
 ## 4. Validation
 

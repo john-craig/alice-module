@@ -7,7 +7,7 @@ Defines how alice records the state of the deployed workspace in a single lock a
 ## Requirements
 
 ### Requirement: Single deployed-workspace lock
-Provisioning SHALL record every asset it writes into a single lock file at `<target>/.alice/workspace.lock`. The lock SHALL begin with a version header and a `workspace` record naming the workspace configuration that produced it, followed by one entry per asset containing the target-relative path, the asset kind (file, directory, or symlink), a content fingerprint (SHA-256 for files, link target for symlinks), the adoption flag, and any `.gitignore` lines alice owns. The lock SHALL contain only target-relative paths and deterministic data — no absolute target path, timestamps, or host-specific values — SHALL be emitted in deterministic order, and SHALL be replaced atomically after a successful run. The lock SHALL be self-ignoring: alice SHALL append `.alice/workspace.lock` to the target `.gitignore` like its other provisioned paths.
+Provisioning SHALL record every asset it writes into a single lock file at `<target>/.alice/workspace.lock`. The lock SHALL begin with a version header and a `workspace` record naming the workspace configuration that produced it, followed by one entry per asset containing the target-relative path, the asset kind (file, directory, or symlink), a content fingerprint (SHA-256 for files, link target for symlinks), the adoption flag, and any ignore lines alice owns in its dedicated ignore file. The lock SHALL contain only target-relative paths and deterministic data — no absolute target path, timestamps, or host-specific values — SHALL be emitted in deterministic order, and SHALL be replaced atomically after a successful run. The lock SHALL be self-ignoring: alice SHALL list `.alice/workspace.lock` in its dedicated ignore file (see the `workspace-ignore-file` capability) like its other provisioned paths.
 
 #### Scenario: lock records provisioned assets
 - **WHEN** a workspace declaring rule files, skills, MCP servers, and packages is provisioned into a target
@@ -19,7 +19,7 @@ Provisioning SHALL record every asset it writes into a single lock file at `<tar
 
 #### Scenario: lock self-ignores
 - **WHEN** a workspace is provisioned with recording enabled
-- **THEN** the target `.gitignore` SHALL contain the exact line `.alice/workspace.lock`
+- **THEN** `.alice/.gitignore` SHALL contain the exact line `.alice/workspace.lock`
 
 ### Requirement: Orphan detection from configuration
 When a lock exists, provisioning SHALL compute the desired asset set from the newly evaluated configuration and SHALL treat every lock entry whose relative path is absent from that set as an orphan. Assets present in both sets SHALL be rewritten as today, unconditionally.
@@ -70,11 +70,11 @@ Before removing an orphan, alice SHALL compare the current content fingerprint w
 - **THEN** the asset SHALL be removed and the lock updated
 
 ### Requirement: Dry-run preview
-`alice switch --dry-run` and `alice clean --dry-run` SHALL report every planned file write, symlink, deletion, directory prune, and `.gitignore` change, and SHALL make no filesystem changes, including the lock.
+`alice switch --dry-run` and `alice clean --dry-run` SHALL report every planned file write, symlink, deletion, directory prune, ignore-file rewrite, and repository ignore-configuration change, and SHALL make no filesystem or repository-configuration changes, including the lock.
 
 #### Scenario: dry-run makes no changes
 - **WHEN** provisioning runs with `--dry-run`
-- **THEN** no asset, directory, `.gitignore`, or lock SHALL be created, overwritten, or deleted
+- **THEN** no asset, directory, ignore file, repository ignore configuration, or lock SHALL be created, overwritten, or deleted
 
 #### Scenario: dry-run reports planned deletions
 - **WHEN** an orphan exists and provisioning runs with `--dry-run`
@@ -107,7 +107,7 @@ After removing orphaned files, alice SHALL remove directories it created that it
 - **THEN** the directory SHALL be kept
 
 ### Requirement: Asset-class scope and shared-file handling
-Cleanup SHALL cover every file-declared asset: `workspace.file` entries, directory-mode rules, skills from file and directory sources, concatenated rules files (`AGENTS.md`, `.hermes.md`), each harness's generated MCP configuration file, and symlinks under `.local/bin/`. The target `.gitignore` SHALL be excluded from deletion: alice SHALL remove only the exact lines it recorded as appended, and SHALL leave every other line and the file itself untouched.
+Cleanup SHALL cover every file-declared asset: `workspace.file` entries, directory-mode rules, skills from file and directory sources, concatenated rules files (`AGENTS.md`, `.hermes.md`), each harness's generated MCP configuration file, and symlinks under `.local/bin/`. Alice SHALL NOT write the target's root `.gitignore`; its ignore lines live in the dedicated ignore file of the `workspace-ignore-file` capability, which is rewritten — not line-pruned — as the asset set changes. The only interaction with the root `.gitignore` SHALL be the legacy migration defined by that capability, which removes exactly the lines alice recorded and leaves every other line and the file itself untouched.
 
 #### Scenario: removed file entry is deleted
 - **WHEN** a `workspace.file` entry is no longer declared
@@ -118,8 +118,8 @@ Cleanup SHALL cover every file-declared asset: `workspace.file` entries, directo
 - **THEN** the symlinks it contributed under `.local/bin/` SHALL be removed
 
 #### Scenario: gitignore lines are pruned selectively
-- **WHEN** an orphan file's path was appended to `.gitignore` by alice
-- **THEN** that exact line SHALL be removed, user-authored lines SHALL remain, and `.gitignore` SHALL NOT be deleted
+- **WHEN** a legacy deployment's lock records lines in the root `.gitignore` and provisioning runs
+- **THEN** those exact lines plus the recorded `.alice/workspace.lock` line SHALL be removed from the root `.gitignore`, user-authored lines SHALL remain, and the root `.gitignore` SHALL NOT be deleted
 
 ### Requirement: alice clean subcommand
 `alice clean` SHALL evaluate the workspace configuration and remove orphans under the same safety rules without provisioning included assets. It SHALL accept `--file`, `--target`, `--name`, `--system`, `--dry-run`, and `--force`. `alice --help` and `alice clean --help` SHALL document the subcommand and its flags.

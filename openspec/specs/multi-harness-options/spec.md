@@ -30,7 +30,7 @@ For harnesses whose rules convention is a directory (`claude` → `.claude/rules
 
 #### Scenario: rules participate in the workspace .gitignore
 - **WHEN** a harness rules entry is provisioned and does not set `dontIgnore = true`
-- **THEN** the provisioned path SHALL be appended to the target directory's `.gitignore`, and SHALL NOT be when `dontIgnore = true`
+- **THEN** the provisioned path SHALL appear as a line in alice's dedicated ignore file (`.alice/.gitignore`), and SHALL NOT when `dontIgnore = true`
 
 ### Requirement: skills provisioning
 For every harness, each `workspace.<harness>.skills` entry SHALL be provisioned at the harness's skills directory prefixed by the attribute name: `claude` → `.claude/skills/`, `opencode` → `.opencode/skills/`, `codex` → `.codex/skills/`, `piagent` → `.pi/skills/`, `hermes` → `.hermes/skills/`. Directory `source` entries SHALL be copied recursively so that a skill directory containing `SKILL.md` provisions correctly.
@@ -49,7 +49,7 @@ For harnesses whose instructions convention is a single file (`codex` and `piage
 - Fragments from all harness namespaces targeting the same file SHALL be concatenated in sorted harness namespace order, then sorted attribute name order within each namespace.
 - Each fragment SHALL be preceded by a marker line of the form `<!-- alice-workspace: workspace.<harness>.rules."<key>" -->` and fragments SHALL be separated by a blank line.
 - A fragment's content SHALL come from its `text`, or from reading its `source` at evaluation time; a `source` that is not a file SHALL fail evaluation.
-- The generated file SHALL be appended to the workspace `.gitignore` only when every contributing fragment has `dontIgnore = false`; if any fragment sets `dontIgnore = true`, the file SHALL NOT be ignored.
+- The generated file SHALL be listed in alice's dedicated ignore file (`.alice/.gitignore`) only when every contributing fragment has `dontIgnore = false`; if any fragment sets `dontIgnore = true`, the file SHALL NOT be ignored.
 
 #### Scenario: codex fragments concatenate into AGENTS.md
 - **WHEN** a workspace sets `workspace.codex.rules."b.md" = "B"` and `workspace.codex.rules."a.md" = "A"` and is provisioned
@@ -65,7 +65,7 @@ For harnesses whose instructions convention is a single file (`codex` and `piage
 
 #### Scenario: any fragment opts out of gitignore
 - **WHEN** `AGENTS.md` is generated from fragments and at least one fragment sets `dontIgnore = true`
-- **THEN** `AGENTS.md` SHALL NOT be appended to the workspace `.gitignore`
+- **THEN** `AGENTS.md` SHALL NOT appear as a line in alice's dedicated ignore file (`.alice/.gitignore`)
 
 ### Requirement: MCP server configuration rendering
 Each harness's `mcpServers` SHALL be rendered into that harness's native MCP configuration file, written only when the option is non-empty. A server entry with `url` set SHALL be rendered in the harness's HTTP form; an entry with `command` set SHALL be rendered in its stdio form. The renderings SHALL be:
