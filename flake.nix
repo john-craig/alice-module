@@ -490,6 +490,37 @@
           # repository need git and a hermetic config environment.
           ignoreCheckInputs = cleanupCheckInputs ++ [ pkgs.git ];
 
+          # Mocked nix-store for the GC-root checks: implements the
+          # `--add-root <path> -r <out>` shape the engine invokes by
+          # creating or re-pointing the symlink like the real one, and
+          # records its argv to $NIX_STORE_MOCK_LOG so checks can assert
+          # the exact registration arguments.
+          mockNixStore = pkgs.writeShellScriptBin "nix-store" ''
+            set -euo pipefail
+            echo "$@" >> "''${NIX_STORE_MOCK_LOG:?NIX_STORE_MOCK_LOG not set}"
+            add_root=""
+            realise=""
+            while [ "$#" -gt 0 ]; do
+              case "$1" in
+                --add-root) add_root="$2"; shift 2 ;;
+                -r|--realise) realise="$2"; shift 2 ;;
+                *) echo "mock nix-store: unexpected argument: $1" >&2; exit 2 ;;
+              esac
+            done
+            if [ -z "$add_root" ] || [ -z "$realise" ]; then
+              echo "mock nix-store: missing --add-root or -r argument" >&2
+              exit 2
+            fi
+            mkdir -p "$(dirname "$add_root")"
+            ln -sfn "$realise" "$add_root"
+            printf '%s\n' "$add_root"
+          '';
+
+          # Checks that exercise the GC-root success path need the mock
+          # discoverable through the ambient PATH that the provisioning
+          # scripts' wrappers preserve.
+          gcrootCheckInputs = cleanupCheckInputs ++ [ mockNixStore ];
+
         in
         {
           # ------------------------------------------------------------------
@@ -1753,6 +1784,114 @@
               exit 1
             fi
             echo "PASS: ignore-file-determinism verified"
+            touch $out
+          '';
+
+          # ------------------------------------------------------------------
+          # gcroot-registers
+          #
+          # A run with a mock nix-store on PATH registers an indirect GC
+          # root: the symlink at .alice/gcroot points at the invoked
+          # script's own store output, the mock saw exactly the
+          # --add-root/-r arguments for it, the run reported the
+          # registration, the lock records no gcroot entry, and the
+          # ignore file carries the self line.
+          # ------------------------------------------------------------------
+          gcroot-registers = pkgs.runCommand "gcroot-registers" {
+            nativeBuildInputs = gcrootCheckInputs;
+          } ''
+            set -euo pipefail
+            mock_log=$(mktemp)
+            export NIX_STORE_MOCK_LOG="$mock_log"
+            target=$(mktemp -d)
+            log="$(workspace-cleanup-full "$target" 2>&1)"
+            printf '%s' "$log" | grep -q 'registered .alice/gcroot'
+            script_out="$(dirname "$(dirname "$(readlink -f "$(command -v workspace-cleanup-full)")")")"
+            test -L "$target/.alice/gcroot"
+            test "$(readlink "$target/.alice/gcroot")" = "$script_out"
+            grep -q -- "--add-root $target/.alice/gcroot" "$mock_log"
+            grep -q -- "-r $script_out" "$mock_log"
+            ! grep -q gcroot "$target/.alice/workspace.lock"
+            grep -qxF '.alice/gcroot' "$target/.alice/.gitignore"
+            echo "PASS: gcroot-registers verified"
+            touch $out
+          '';
+
+          # ------------------------------------------------------------------
+          # gcroot-graceful-skip
+          #
+          # Without any nix-store reachable (no mock on PATH, and no
+          # system fallback visible inside the build sandbox),
+          # provisioning still succeeds end to end, reports the
+          # informational note, creates no root, and omits the ignore
+          # self line.
+          # ------------------------------------------------------------------
+          gcroot-graceful-skip = pkgs.runCommand "gcroot-graceful-skip" {
+            nativeBuildInputs = cleanupCheckInputs;
+          } ''
+            set -euo pipefail
+            target=$(mktemp -d)
+            log="$(workspace-cleanup-full "$target" 2>&1)"
+            printf '%s' "$log" | grep -q 'nix-store not found'
+            test -f "$target/keep.txt"
+            test ! -e "$target/.alice/gcroot"
+            grep -qxF 'keep.txt' "$target/.alice/.gitignore"
+            ! grep -qxF '.alice/gcroot' "$target/.alice/.gitignore"
+            echo "PASS: gcroot-graceful-skip verified"
+            touch $out
+          '';
+
+          # ------------------------------------------------------------------
+          # gcroot-dry-run
+          #
+          # --dry-run reports the would-be registration, never invokes
+          # the mock, and leaves no root — no .alice/ at all — behind on
+          # a fresh target.
+          # ------------------------------------------------------------------
+          gcroot-dry-run = pkgs.runCommand "gcroot-dry-run" {
+            nativeBuildInputs = gcrootCheckInputs;
+          } ''
+            set -euo pipefail
+            mock_log=$(mktemp)
+            export NIX_STORE_MOCK_LOG="$mock_log"
+            target=$(mktemp -d)
+            log="$(workspace-cleanup-full --dry-run "$target" 2>&1)"
+            printf '%s' "$log" | grep -q 'would register .alice/gcroot'
+            test ! -s "$mock_log"
+            test ! -e "$target/.alice/gcroot"
+            test ! -e "$target/.alice"
+            echo "PASS: gcroot-dry-run verified"
+            touch $out
+          '';
+
+          # ------------------------------------------------------------------
+          # gcroot-repoint
+          #
+          # Switching configurations re-points the root at the new
+          # script output so dropped dependencies become collectible;
+          # the mock sees exactly one registration per run, and repeated
+          # runs of the same configuration keep the target stable.
+          # ------------------------------------------------------------------
+          gcroot-repoint = pkgs.runCommand "gcroot-repoint" {
+            nativeBuildInputs = gcrootCheckInputs;
+          } ''
+            set -euo pipefail
+            mock_log=$(mktemp)
+            export NIX_STORE_MOCK_LOG="$mock_log"
+            target=$(mktemp -d)
+            workspace-cleanup-full "$target" > /dev/null
+            full_out="$(dirname "$(dirname "$(readlink -f "$(command -v workspace-cleanup-full)")")")"
+            test "$(readlink "$target/.alice/gcroot")" = "$full_out"
+            calls_before=$(wc -l < "$mock_log")
+            workspace-cleanup-reduced "$target" > /dev/null
+            reduced_out="$(dirname "$(dirname "$(readlink -f "$(command -v workspace-cleanup-reduced)")")")"
+            test "$full_out" != "$reduced_out"
+            test "$(readlink "$target/.alice/gcroot")" = "$reduced_out"
+            calls_after=$(wc -l < "$mock_log")
+            test "$((calls_after - calls_before))" = 1
+            workspace-cleanup-reduced "$target" > /dev/null
+            test "$(readlink "$target/.alice/gcroot")" = "$reduced_out"
+            echo "PASS: gcroot-repoint verified"
             touch $out
           '';
 

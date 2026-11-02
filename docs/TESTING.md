@@ -76,6 +76,32 @@ nix build -L --no-link .#checks.x86_64-linux.cleanup-preserves-modified
 
 ---
 
+## GC-root checks
+
+Every run that modifies a target registers an indirect GC root at
+`<target>/.alice/gcroot` pointing at the provisioning script's own store
+output, so a garbage collection run cannot delete the deployed workspace's
+store dependencies (package links, `source` content, MCP command
+executables — the script's closure covers them all).
+
+The success path is exercised hermetically: `flake.nix` defines a mock
+`nix-store` (`mockNixStore`, a `writeShellScriptBin`) that implements the
+`--add-root <path> -r <out>` shape by creating or re-pointing the symlink
+and records its argv to `$NIX_STORE_MOCK_LOG`.  The engine discovers it
+through the ambient `PATH` that the provisioning scripts'
+`writeShellApplication` wrappers preserve.  Inside the build sandbox no real
+`nix-store` is reachable — neither on `PATH` nor through the fallback
+locations the engine probes — which is what the skip check relies on.
+
+| Check | Scenario | Passes when |
+|---|---|---|
+| `gcroot-registers` | provision with the mock on `PATH` | the run reports `registered .alice/gcroot`, the symlink points at the invoked script's own output, the mock saw the exact `--add-root`/`-r` arguments, the lock has no `gcroot` entry, and `.alice/.gitignore` carries the line |
+| `gcroot-graceful-skip` | provision with no `nix-store` reachable | the run succeeds, prints the informational note, creates no root, and omits the ignore line |
+| `gcroot-dry-run` | `--dry-run` with the mock on `PATH` | `would register .alice/gcroot` is printed, the mock is never invoked, and no `.alice/` appears |
+| `gcroot-repoint` | switch `cleanup-full` → `cleanup-reduced` with the mock | the symlink target changes to the new script output, the mock sees one call per run, repeated runs keep it stable |
+
+---
+
 ## Docker tests
 
 Tests covering Docker image build and runtime (Tests 2–9) have moved to

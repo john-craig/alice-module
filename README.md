@@ -256,6 +256,60 @@ alice clean --force         # also remove adopted/modified orphans
 reconciliation step against the recorded lock.  It accepts the same
 `--file`/`--target`/`--name`/`--system` selection flags as `alice switch`.
 
+### Garbage collection safety
+
+Workspace deployments lean on the Nix store: package links under
+`.local/bin`, `source`-based file content, and MCP server commands baked into
+generated harness configs all point at store paths.  A garbage collection run
+(`nix store gc`, `nix-collect-garbage`) would otherwise delete anything not
+otherwise referenced, silently breaking the deployed workspace.
+
+**The root.**  Every run that modifies the target — provisioning and
+`alice clean` alike — registers an indirect GC root at
+`<target>/.alice/gcroot` before writing or removing any asset:
+
+```bash
+nix-store --add-root <target>/.alice/gcroot -r <script-output>
+```
+
+The root points at the provisioning script's own store output rather than at
+a list of individual dependencies.  That output's closure transitively
+contains everything the run deploys: the packages behind `.local/bin` links,
+the `source` files copied into the target, and — because interpolated store
+paths keep their string context — the executables named by MCP server
+`command` strings in generated configs.  One root therefore protects the
+whole deployment.
+
+**Lifecycle.**  The root lives inside the target, which makes it
+self-cleaning:
+
+- *Re-pointing.*  Each run re-registers the root against the script output it
+  is about to deploy, so switching configurations moves the root to the new
+  closure; dependencies dropped by the switch become collectible again.
+- *Deletion.*  Removing the target directory leaves the collector's
+  registration pointing at a nonexistent path; dangling registrations are
+  ignored, so the dependencies are released by a later collection run.  There
+  is no central state to prune and no separate command to run.
+- *Moving.*  Indirect roots cannot be moved: after relocating a target
+  (e.g. with `mv`), the stale registration keeps protecting the old closure
+  and the new location is unprotected until the next run heals it by
+  re-registering.  Run `alice switch` once from the new location.
+
+**Best effort.**  Registration never fails a run.  Without a `nix-store` on
+`PATH` — or in the standard NixOS and multi-user profile fallback locations —
+the run prints a note and continues; a failed registration prints a warning
+naming the error.  `--dry-run` reports `would register .alice/gcroot` and
+touches nothing.  The root is not part of the lock (it is derived state), and
+its `.alice/gcroot` ignore line appears only when a root actually exists.
+
+**The `builtins.toString` caveat.**  The MCP-command mechanism relies on
+Nix's string context: `"${pkgs.hello}/bin/hello"` keeps the `hello`
+reference in the generated config's derivation, so it lands in the rooted
+closure.  Passing such a string through `builtins.toString` drops the
+context — the rendered config still contains the path, but the derivation no
+longer depends on `hello`, and neither the build nor the root keeps it
+alive.  Avoid `builtins.toString` on store-path strings.
+
 ---
 
 ## Quick start — library (downstream flake)
@@ -317,6 +371,7 @@ examples/
   workspace.nix                  This repo's own workspace (registers clinotes for OpenCode)
   workspace.lock                 Deployed-state lock written by provisioning (gitignored)
   .gitignore                     Alice-owned ignore file listing every provisioned asset
+  gcroot                         Indirect GC root anchoring the deployment's store dependencies (gitignored)
 AGENTS.md                        Standing instructions for coding agents (dev shell, memory)
 .envrc                           direnv entry point (`use flake`)
 ```
@@ -872,10 +927,13 @@ script has two Nix expression files baked in at build time:
    `--arg` / `--argstr`, keeping the expression file itself static.
 
 3. **Provision** — the resulting `workspace-<name>` script is executed against
-   the target directory.  It writes the declared assets, rewrites
-   `.alice/.gitignore` and activates it via `core.excludesFile`, reconciles
-   the deployed state against `.alice/workspace.lock` (removing orphans,
-   preserving adopted or modified files), and rewrites the lock — see
+   the target directory.  It first registers an indirect GC root at
+   `.alice/gcroot` pointing at its own store output (see
+   [Garbage collection safety](#garbage-collection-safety)), then writes the
+   declared assets, rewrites `.alice/.gitignore` and activates it via
+   `core.excludesFile`, reconciles the deployed state against
+   `.alice/workspace.lock` (removing orphans, preserving adopted or modified
+   files), and rewrites the lock — see
    [Cleaning up removed assets](#cleaning-up-removed-assets).
 
 This is the same evaluation model as `home-manager switch`: the host's Nix

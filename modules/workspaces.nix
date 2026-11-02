@@ -1144,7 +1144,8 @@ let
         # is every alice-created asset still present that does not opt out:
         # desired file assets and package links, plus lock-recorded lines
         # whose asset survived (preserved or deferred orphans), plus the
-        # file itself and — when recording is enabled — the lock.
+        # file itself, the lock (when recording is enabled), and the GC
+        # root (when one was registered).
         write_ignore_file() {
           local -a lines=()
           local p
@@ -1164,6 +1165,9 @@ let
           lines+=(".alice/.gitignore")
           if [ "$RECORD_DEFAULT" = "1" ]; then
             lines+=(".alice/workspace.lock")
+          fi
+          if [ "$GCROOT_OK" = "1" ]; then
+            lines+=(".alice/gcroot")
           fi
           if [ "$DRY_RUN" = "1" ]; then
             echo "  would update .alice/.gitignore"
@@ -1237,7 +1241,59 @@ let
           fi
         }
 
+        # Register an indirect GC root at <target>/.alice/gcroot pointing
+        # at this script's own store output.  The output's closure contains
+        # every store dependency alice deploys (package links in .local/bin,
+        # MCP command paths in generated configs, source content), so one
+        # root protects the whole deploy.  The root lives inside the target:
+        # deleting the target leaves the collector registration dangling
+        # and ignored, releasing the dependencies.  Best-effort by design —
+        # a missing nix-store or a failed registration never fails a run.
+        # The ambient PATH is reachable because writeShellApplication
+        # prefixes runtimeInputs onto it rather than replacing it.
+        GCROOT_OK=0
+        register_gc_root() {
+          GCROOT_OK=0
+          local self out nix_store err
+          self="$(readlink -f "$0")"
+          out="$(dirname "$(dirname "$self")")"
+          case "$out" in
+            /nix/store/*) ;;
+            *)
+              echo "alice: note: not running from the Nix store; skipping GC root registration"
+              return 0
+              ;;
+          esac
+          if [ "$DRY_RUN" = "1" ]; then
+            echo "  would register .alice/gcroot"
+            GCROOT_OK=1
+            return 0
+          fi
+          nix_store=""
+          if command -v nix-store > /dev/null 2>&1; then
+            nix_store="$(command -v nix-store)"
+          elif [ -x /run/current-system/sw/bin/nix-store ]; then
+            nix_store=/run/current-system/sw/bin/nix-store
+          elif [ -x /nix/var/nix/profiles/default/bin/nix-store ]; then
+            nix_store=/nix/var/nix/profiles/default/bin/nix-store
+          else
+            echo "alice: note: nix-store not found; skipping GC root registration"
+            return 0
+          fi
+          mkdir -p "$TARGET_DIR/.alice"
+          if err="$("$nix_store" --add-root "$TARGET_DIR/.alice/gcroot" -r "$out" 2>&1)"; then
+            echo "  registered .alice/gcroot"
+            GCROOT_OK=1
+          else
+            warn "could not register GC root .alice/gcroot: $(printf '%s' "$err" | head -n1)"
+          fi
+        }
+
         echo "Setting up workspace '${name}' in $TARGET_DIR ..."
+
+        # Before any asset is written: anchor the store dependencies this
+        # run deploys against garbage collection.
+        register_gc_root
 
         if [ "$CLEAN_ONLY" = "0" ]; then
           for entry in "''${WRITE_ENTRIES[@]}"; do
