@@ -52,7 +52,10 @@
 #       workspace.claude.skills."MySkill/SKILL.md" = { … };
 #       workspace.claude.mcpServers.my-server.command = "npx";
 #
-#       # OpenCode — .opencode/rule/, .opencode/skills/, opencode.json
+#       # OpenCode — .opencode/rule/, .opencode/skills/, .opencode/opencode.json
+#       # (every rule is referenced from the generated config's
+#       #  `instructions` array; the root opencode.json and AGENTS.md stay
+#       #  user-owned)
 #       workspace.opencode.rules."my-rule.md" = "…";
 #       workspace.opencode.skills."MySkill/SKILL.md" = { … };
 #       workspace.opencode.mcpServers.my-server.command = "npx";
@@ -74,8 +77,8 @@
 #       workspace.hermes.mcpServers.my-server.command = "npx";
 #
 #       # Agent namespace — harness-neutral assets fanned out to every
-#       # harness listed in workspace.harnesses (currently: bob).  The two
-#       # declarations below produce the identical
+#       # harness listed in workspace.harnesses (currently: bob, opencode).
+#       # The two declarations below produce the identical
 #       # .bob/skills/my-generic-skill/SKILL.md tree:
 #       workspace.harnesses = [ "bob" ];
 #       workspace.agent.skills."my-generic-skill" = utils.repo my-repo "skills/my-skill";
@@ -215,7 +218,9 @@ let
   #               "concat"    — rule fragments from every harness targeting
   #                the same `rulesTarget` are concatenated into one file.
   #   skillsTarget  directory every skills entry maps into.
-  #   mcpTarget     MCP configuration file rendered from mcpServers.
+  #   mcpTarget     MCP configuration file rendered from mcpServers — and,
+  #                 for harness modules providing `renderConfigDoc`
+  #                 (opencode), from rules as well.
   #   renderer      entry in mcpRenderers used for this harness.
   # ---------------------------------------------------------------------------
   # Harness modules — extracted harness definitions (modules/harnesses/*.nix).
@@ -227,6 +232,7 @@ let
   # ---------------------------------------------------------------------------
   harnessModules = {
     bob = import ./harnesses/bob.nix { inherit lib; };
+    opencode = import ./harnesses/opencode.nix { inherit lib; };
   };
 
   # The layout table: extracted harness modules first, then the harnesses
@@ -242,14 +248,6 @@ let
         skillsTarget = ".claude/skills/";
         mcpTarget   = ".mcp.json";
         renderer    = "claude";
-      };
-      opencode = {
-        title       = "OpenCode";
-        rulesMode   = "directory";
-        rulesTarget = ".opencode/rule/";
-        skillsTarget = ".opencode/skills/";
-        mcpTarget   = "opencode.json";
-        renderer    = "opencode";
       };
       codex = {
         title       = "Codex";
@@ -304,6 +302,11 @@ let
           ${h.title} rule files written under `${h.rulesTarget}` in the target
           directory.  The attribute name is the relative path beneath
           `${h.rulesTarget}`.
+        ''
+        + lib.optionalString (hasConfigDoc name) ''
+          Each deployed rule file is additionally referenced from the
+          `instructions` array of the generated config document
+          (`${h.mcpTarget}`) so the harness loads it.
         '';
       example = examples.rules or {
         "my-rules.md" = "# My rule\n";
@@ -536,16 +539,6 @@ let
           // lib.optionalAttrs (srv.args != []) { args = srv.args; }
           // lib.optionalAttrs (srv.env  != {}) { env  = srv.env; };
 
-      # OpenCode — stdio uses `type = "local"` with an argv array named
-      # `command` and `environment` for env vars; HTTP uses `type = "remote"`.
-      opencode = srv:
-        if srv.url != null then
-          { type = "remote"; url = srv.url; }
-          // lib.optionalAttrs (srv.headers != {}) { headers = srv.headers; }
-        else
-          { type = "local"; command = [ srv.command ] ++ srv.args; }
-          // lib.optionalAttrs (srv.env != {}) { environment = srv.env; };
-
       # Codex — stdio only (TOML tables; HTTP entries are rejected at
       # evaluation time by validateMcpServer).
       codex = srv:
@@ -587,6 +580,14 @@ let
       (map (n: "workspace.${n}.mcpServers")
         (lib.attrNames (lib.filterAttrs (_: m: m.supportsAlwaysAllow or false)
           harnessModules)));
+
+  # Whether a harness's module provides a config-document builder
+  # (`renderConfigDoc`).  Such a module owns its whole generated config
+  # file — including rules-triggered writes (OpenCode's `instructions`
+  # array references every deployed rule file).  Harnesses without one
+  # keep the engine default: the file is written from mcpServers only.
+  hasConfigDoc = hName:
+    (harnessModules.${hName} or {}).renderConfigDoc or null != null;
 
   # ---------------------------------------------------------------------------
   # validateMcpServer — evaluation-time validation for harnesses without
@@ -684,16 +685,24 @@ let
     # ---------------------------------------------------------------------------'';
 
   # ---------------------------------------------------------------------------
-  # renderMcpConfig — render one harness's mcpServers option into its native
-  # configuration document.  Bob's output is byte-identical to the pre-table
-  # implementation (compact JSON via builtins.toJSON).
+  # renderMcpConfig — render one harness's effective MCP servers (and, for
+  # harness modules providing a config-document builder, its effective rule
+  # target paths) into the native configuration document.  Returns the file
+  # text, or null when nothing should be written.  Bob's output is
+  # byte-identical to the pre-table implementation (compact JSON via
+  # builtins.toJSON).
   # ---------------------------------------------------------------------------
-  renderMcpConfig = harnessName: servers:
+  renderMcpConfig = harnessName: servers: rulePaths:
     let
       h = harnesses.${harnessName};
       rendered = lib.mapAttrs (_: mcpRenderers.${h.renderer}) servers;
+      # Harness modules providing renderConfigDoc own the whole document,
+      # including the write/no-write decision.
+      moduleDoc = (harnessModules.${harnessName} or {}).renderConfigDoc or null;
     in
-    if h.renderer == "codex" then
+    if moduleDoc != null then moduleDoc servers rulePaths
+    else if servers == {} then null
+    else if h.renderer == "codex" then
       renderCodexToml rendered
     else if h.renderer == "hermes" then
       hermesMcpMergeNotice + "\n\n" + renderYamlNode "" { mcp_servers = rendered; } + "\n"
@@ -755,7 +764,7 @@ let
         ++ lib.mapAttrsToList (k: _:
              { path = "${h.skillsTarget}${k}"; origin = "workspace.${hName}.skills.\"${k}\""; })
              cfg.${hName}.skills
-        ++ lib.optionals (effectiveMcp hName != {})
+        ++ lib.optionals (configFires hName)
              [ { path = h.mcpTarget; origin = mcpOrigin hName; } ]
       ) harnessNames;
 
@@ -834,14 +843,47 @@ let
         else own // fanned;
 
       # Merge-aware origin for the single per-harness mcpTarget claim.
+      # Rules contribute to the config document — and therefore to this
+      # claim's origin — only for harnesses whose document carries them
+      # (OpenCode's instructions array).
       mcpOrigin = hName:
         let
           own    = cfg.${hName}.mcpServers != {};
           fanned = lib.elem hName agentTargets && cfg.agent.mcpServers != {};
+          ruleSources = lib.optionals (hasConfigDoc hName)
+            (lib.optional (cfg.${hName}.rules != {}) "workspace.${hName}.rules"
+            ++ lib.optional (lib.elem hName agentTargets && cfg.agent.rules != {})
+                 "workspace.agent.rules (→ ${hName})");
+          serverSources =
+            if own && fanned then
+              [ "workspace.${hName}.mcpServers" "workspace.agent.mcpServers (merged)" ]
+            else if own then [ "workspace.${hName}.mcpServers" ]
+            else if fanned then [ "workspace.agent.mcpServers (→ ${hName})" ]
+            else [];
         in
-        if own && fanned then "workspace.${hName}.mcpServers + workspace.agent.mcpServers (merged)"
-        else if own then "workspace.${hName}.mcpServers"
-        else "workspace.agent.mcpServers (→ ${hName})";
+        lib.concatStringsSep " + " (serverSources ++ ruleSources);
+
+      # Effective directory-mode rule target paths for one harness (own ∪
+      # agent-fanned), sorted — a config document's `instructions` array
+      # references every deployed rule file by its target path.  Name
+      # collisions between the two sources are rejected by the
+      # duplicate-target detection before anything deploys.
+      effectiveRulePaths = hName:
+        let
+          h      = harnesses.${hName};
+          fanned = if lib.elem hName agentTargets then cfg.agent.rules else {};
+        in
+        if h.rulesMode != "directory" then []
+        else lib.sort (a: b: a < b)
+          (map (k: "${h.rulesTarget}${k}") (lib.attrNames (cfg.${hName}.rules // fanned)));
+
+      # The config file is claimed exactly when it is written: when
+      # effective servers exist, or — for harnesses whose config document
+      # carries rules (OpenCode's instructions) — when effective rules
+      # exist.
+      configFires = hName:
+        effectiveMcp hName != {}
+        || (hasConfigDoc hName && effectiveRulePaths hName != []);
 
       # Concat-mode harnesses concatenate rule fragments into one file;
       # agent fan-out does not extend to that mode yet.  Unreachable today
@@ -931,12 +973,15 @@ let
       ) agentTargets;
 
       mcpEntries = lib.concatMap (hName:
-        let h = harnesses.${hName}; in
-        lib.optionals (effectiveMcp hName != {})
+        let
+          h    = harnesses.${hName};
+          text = renderMcpConfig hName (effectiveMcp hName) (effectiveRulePaths hName);
+        in
+        lib.optionals (text != null)
           [{
             name  = h.mcpTarget;
             value = {
-              text       = renderMcpConfig hName (effectiveMcp hName);
+              inherit text;
               source     = null;
               dontIgnore = false;
             };

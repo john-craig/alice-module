@@ -1,3 +1,8 @@
+---
+name: my-skill
+description: Fixture skill from the local skill-repo fixture used by flake checks.
+---
+
 # My Skill
 
 Fixture skill from the local skill-repo fixture used by flake checks.

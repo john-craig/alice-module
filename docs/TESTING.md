@@ -158,6 +158,50 @@ registration contract comes from Bob's own loader code (`dist/bob.js`):
 
 ---
 
+## OpenCode registration check
+
+`checks.x86_64-linux.opencode-registration` (x86_64-linux only — it drives
+`packages.opencode`, a Bun-compiled x86_64-linux ELF) provisions a fixture
+workspace with skills, rules, and MCP servers — stdio and remote — declared
+once through the `workspace.opencode.*` namespace and once through
+`workspace.agent.*` with `workspace.harnesses = [ "opencode" ];` — into a
+temporary target, then asks the **real OpenCode CLI** (`packages.opencode`,
+`opencode-ai` 1.19.5) what it sees there. OpenCode discovers the project
+config by walking up from the cwd, so the check `cd`s into the target and
+runs with a scratch `HOME` (it needs a writable home for its state locks
+under `~/.local/state/opencode`).
+
+### Pinned inspection surface (`opencode-ai` 1.19.5)
+
+Empirically pinned against the packaged CLI — offline, no credentials, fresh
+`HOME`:
+
+| Command | Reports | Notes |
+|---|---|---|
+| `opencode --version` | `1.19.5` | smoke: the unmodified Bun ELF runs through the nix glibc loader |
+| `opencode mcp list` | every server in the merged config, with status | offline, the stdio commands fail the handshake instantly and the remote host does not resolve — every server still lists with a `failed` status and the command exits 0, so the check asserts names only |
+| `opencode debug skill` | JSON array of loaded skills: `name`, `description`, `location` (absolute), `content` | discovery requires SKILL.md YAML frontmatter; the skill name comes from the frontmatter, not the directory (identical names shadow) |
+| `opencode debug config` | JSON of the resolved config: the `instructions` rule paths and the `mcp` server entries | exact command arrays and `environment` are asserted; **header values are redacted by the CLI itself** (`***`), so only header names are asserted |
+| `opencode mcp add <name> --env K=V -- <cmd> <args…>` | writes `~/.config/opencode/opencode.jsonc` (user-level global config) as pretty JSON with `$schema` and a `mcp` map | round-trip proof of the server-entry structure — the written entry is structurally identical to alice's rendered one |
+
+Notes on placement and the version pin:
+
+- alice's generated config sits at `.opencode/opencode.json`; OpenCode
+  deep-merges it with the user-owned root `opencode.json` and
+  `~/.config/opencode/opencode.jsonc`. `AGENTS.md` and a root
+  `opencode.json` stay user-owned — the harness options never create or
+  modify them.
+- 1.19.5 is the v1 npm line. OpenCode v2 is not published to npm and depends
+  on a background service, which would break hermetic offline checks; the
+  config contract alice renders (`mcp` key, `instructions` array,
+  `.opencode/opencode.json` placement) is shared via the live schema.
+
+| Check | Scenario | Passes when |
+|---|---|---|
+| `opencode-registration` | provision the fixture into a temp target, `cd` into it, run `opencode mcp list`, `opencode debug skill`, `opencode debug config`, and replay a fixture server through `opencode mcp add` in the scratch HOME | every provisioned MCP server is listed by name (offline `failed` statuses, exit 0); both skills appear in `debug skill` with locations under `.opencode/skills/`; `debug config` resolves both rule paths in `instructions` (sorted) and the stdio servers with exact command arrays and environment plus the remote url (header values redacted, names only); OpenCode's own `mcp add` entry is structurally identical to alice's rendered one; the generated config sits at `.opencode/opencode.json` with no root `opencode.json` |
+
+---
+
 ## Docker tests
 
 Tests covering Docker image build and runtime (Tests 2–9) have moved to

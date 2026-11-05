@@ -173,6 +173,13 @@
           bob = pkgs.callPackage ./packages/bob { };
 
           # ------------------------------------------------------------------
+          # opencode — the opencode-ai harness CLI, v1 npm line (1.19.5).
+          # Used by flake checks to verify alice-deployed .opencode/ assets
+          # are registered, and usable directly:
+          #   nix run .#opencode -- --version
+          # ------------------------------------------------------------------
+
+          # ------------------------------------------------------------------
           # clinotes — hermetic build of the clinotes MCP server (project
           # memory for coding agents).  Registered for OpenCode sessions in
           # this repository by .alice/workspace.nix; the definition is
@@ -204,6 +211,11 @@
           # Default package: the sample workspace
           default =
             sampleWsCfg.provision pkgs;
+        }
+        # opencode ships as a Bun-compiled x86_64-linux ELF; expose it only
+        # on the system it can run.
+        // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          opencode = pkgs.callPackage ./packages/opencode { };
         }
       );
 
@@ -277,6 +289,18 @@
             }
           '';
 
+          wsNativeFalseOpenCodeStoreMcp = pkgs.writeText "ws-native-false-opencode-store-mcp.nix" ''
+            { pkgs, utils, workspaces }:
+            { workspaces."test-ws" = {
+                workspace.native = false;
+                workspace.opencode.mcpServers."my-server" = {
+                  command = "${pkgs.nodejs}/bin/node";
+                  args    = [ "server.js" ];
+                };
+              };
+            }
+          '';
+
           wsNativeFalseUndeclaredBinary = pkgs.writeText "ws-native-false-undeclared-binary.nix" ''
             { pkgs, utils, workspaces }:
             { workspaces."test-ws" = {
@@ -295,6 +319,7 @@
                 workspace.native = false;
                 workspace.file."hello.txt" = "Hello from non-native mode.\n";
                 workspace.bob.rules."rules.md" = "# Rules\n\n- Be good.\n";
+                workspace.opencode.rules."oc-rules.md" = "# OpenCode rules\n";
               };
             }
           '';
@@ -391,6 +416,42 @@
               }; }
           '';
 
+          # Fixture workspace for the opencode-registration check.  Skills,
+          # rules, and stdio MCP servers are declared once through the
+          # workspace.opencode.* namespace and once through
+          # workspace.agent.* fanned out via workspace.harnesses, so the
+          # check can ask the real OpenCode CLI about both deployment
+          # paths at once.  The stdio commands exit before the MCP
+          # handshake (deterministic offline); the remote host does not
+          # resolve.
+          wsOpenCodeRegistration = pkgs.writeText "ws-opencode-registration.nix" ''
+            { pkgs, utils, workspaces }:
+            let skill-repo = ${./checks/fixtures/skill-repo}; in
+            { workspaces."oc-reg" = {
+                workspace.opencode.skills."my-skill" = utils.repo skill-repo "skills/my-skill";
+                workspace.opencode.rules."namespaced-rule.md" = "namespaced rule text\n";
+                workspace.opencode.mcpServers.namespaced-server = {
+                  command = "/bin/sh";
+                  args    = [ "-c" "exit 1" ];
+                  env     = { OC_NAMESPACED = "yes"; };
+                };
+                workspace.opencode.mcpServers.remote-server = {
+                  url     = "https://example.invalid/mcp";
+                  headers = { Authorization = "Bearer oc-secret"; };
+                };
+                workspace.harnesses = [ "opencode" ];
+                workspace.agent.skills."agent-skill/SKILL.md" =
+                  "---\nname: agent-skill\ndescription: Agent-fanned skill declared through workspace.agent.skills.\n---\n\nAgent-fanned skill body.\n";
+                workspace.agent.skills."agent-skill/references/nested.md" = "agent-skill nested reference\n";
+                workspace.agent.rules."agent-rule.md" = "agent rule text\n";
+                workspace.agent.mcpServers.agent-server = {
+                  command = "/bin/sh";
+                  args    = [ "-c" "exit 1" ];
+                  env     = { OC_AGENT = "yes"; };
+                };
+              }; }
+          '';
+
           # Inline workspace exercising every new harness namespace.  The
           # piagent skill uses a writeTextDir store path so the directory-copy
           # provisioning path is exercised alongside plain text entries.
@@ -479,6 +540,15 @@
             }
           '';
 
+          wsNativeFalseOpenCodeRuleSource = pkgs.writeText "ws-native-false-opencode-rule-source.nix" ''
+            { pkgs, utils, workspaces }:
+            { workspaces."test-ws" = {
+                workspace.native = false;
+                workspace.opencode.rules."my-rule.md".source = builtins.toFile "my-rule.md" "rule";
+              };
+            }
+          '';
+
           # ------------------------------------------------------------------
           # Cleanup test workspaces.  Each is provisioned under its own name so
           # one target can be switched from one configuration to another.
@@ -498,6 +568,8 @@
             workspace.bob.rules."drop.md" = "drop rule\n";
             workspace.bob.skills."old-skill/SKILL.md" = "old skill\n";
             workspace.bob.mcpServers."s1" = { command = "npx"; };
+            workspace.opencode.rules."keep-oc.md" = "keep opencode rule\n";
+            workspace.opencode.rules."drop-oc.md" = "drop opencode rule\n";
             workspace.packages = [ pkgs.ripgrep ];
             workspace.harnesses = [ "bob" ];
             workspace.agent.rules."agent-rule.md" = "agent rule\n";
@@ -507,6 +579,7 @@
           cleanupReduced = mkCleanupWs "cleanup-reduced.nix" "cleanup-reduced" ''
             workspace.file."keep.txt" = "keep\n";
             workspace.bob.rules."keep.md" = "keep rule\n";
+            workspace.opencode.rules."keep-oc.md" = "keep opencode rule\n";
           '';
 
           cleanupDisabled = mkCleanupWs "cleanup-disabled.nix" "cleanup-disabled" ''
@@ -704,6 +777,19 @@
             pkgs.runCommand "native-false-blocks-store-path-mcp" {} "touch $out";
 
           # ------------------------------------------------------------------
+          # native-false-blocks-opencode-store-mcp
+          #
+          # workspace.native = false with an OpenCode MCP server command
+          # that starts with /nix/store/ must throw at Nix evaluation time.
+          # ------------------------------------------------------------------
+          native-false-blocks-opencode-store-mcp =
+            let
+              result = builtins.tryEval (mkEngine {} "test-ws" wsNativeFalseOpenCodeStoreMcp);
+            in
+            assert !result.success;
+            pkgs.runCommand "native-false-blocks-opencode-store-mcp" {} "touch $out";
+
+          # ------------------------------------------------------------------
           # native-false-blocks-undeclared-host-binary
           #
           # workspace.native = false with an MCP server using a plain command
@@ -740,6 +826,20 @@
               fi
               if [ ! -f "$target/.bob/rules/rules.md" ]; then
                 echo "FAIL: .bob/rules/rules.md was not created"
+                exit 1
+              fi
+              # Text-based OpenCode rules are non-native-safe: the generated
+              # config references them by relative path only.
+              if [ ! -f "$target/.opencode/rule/oc-rules.md" ]; then
+                echo "FAIL: .opencode/rule/oc-rules.md was not created"
+                exit 1
+              fi
+              if [ ! -f "$target/.opencode/opencode.json" ]; then
+                echo "FAIL: .opencode/opencode.json was not created"
+                exit 1
+              fi
+              if ! grep -q '"instructions":\[.*"\.opencode/rule/oc-rules\.md"' "$target/.opencode/opencode.json"; then
+                echo "FAIL: .opencode/opencode.json does not reference oc-rules.md"
                 exit 1
               fi
 
@@ -866,9 +966,14 @@
               [ -f "$target/.mcp.json" ]                                                  || fail ".mcp.json missing"
               grep -q '"mcpServers"' "$target/.mcp.json"                                  || fail ".mcp.json missing mcpServers key"
               grep -q '"type":"http"' "$target/.mcp.json"                                 || fail ".mcp.json missing http server"
-              [ -f "$target/opencode.json" ]                                              || fail "opencode.json missing"
-              grep -q '"local"' "$target/opencode.json"                                   || fail "opencode.json missing local type"
-              grep -q '"command":\["npx","-y","server-fs"\]' "$target/opencode.json"      || fail "opencode.json command array wrong"
+              [ -f "$target/.opencode/opencode.json" ]                                    || fail ".opencode/opencode.json missing"
+              [ ! -e "$target/opencode.json" ]                                            || fail "root opencode.json must not exist"
+              grep -q '"$schema":"https://opencode.ai/config.json"' "$target/.opencode/opencode.json" || fail ".opencode/opencode.json missing \$schema"
+              grep -q '"mcp":{' "$target/.opencode/opencode.json"                         || fail ".opencode/opencode.json missing mcp key"
+              grep -q '"mcpServers"' "$target/.opencode/opencode.json" && fail ".opencode/opencode.json must not carry a mcpServers key" || true
+              grep -q '"local"' "$target/.opencode/opencode.json"                         || fail ".opencode/opencode.json missing local type"
+              grep -q '"command":\["npx","-y","server-fs"\]' "$target/.opencode/opencode.json" || fail ".opencode/opencode.json command array wrong"
+              grep -q '"instructions":\[.*"\.opencode/rule/team\.md"' "$target/.opencode/opencode.json" || fail ".opencode/opencode.json missing instructions entry for team.md"
               [ -f "$target/.codex/config.toml" ]                                         || fail ".codex/config.toml missing"
               grep -q '\[mcp_servers' "$target/.codex/config.toml"                        || fail ".codex/config.toml missing mcp_servers table"
               grep -q 'command = "npx"' "$target/.codex/config.toml"                      || fail ".codex/config.toml missing command"
@@ -1079,6 +1184,19 @@ PYEOF
             in
             assert !result.success;
             pkgs.runCommand "native-false-blocks-harness-source" {} "touch $out";
+
+          # ------------------------------------------------------------------
+          # native-false-blocks-opencode-rule-source
+          #
+          # workspace.native = false with a source-based OpenCode rule must
+          # throw at Nix evaluation time.
+          # ------------------------------------------------------------------
+          native-false-blocks-opencode-rule-source =
+            let
+              result = builtins.tryEval (mkEngine {} "test-ws" wsNativeFalseOpenCodeRuleSource);
+            in
+            assert !result.success;
+            pkgs.runCommand "native-false-blocks-opencode-rule-source" {} "touch $out";
 
           # ------------------------------------------------------------------
           # alice-init-creates-file
@@ -1616,15 +1734,26 @@ PYEOF
             test -f "$target/.bob/rules/agent-rule.md"
             test -f "$target/.bob/skills/agent-skill/SKILL.md"
             grep -qxF '.bob/skills/agent-skill/SKILL.md' "$target/.alice/.gitignore"
+            # The rules-triggered OpenCode config participates in lock and
+            # ignore like every other provisioned file.
+            test -f "$target/.opencode/rule/drop-oc.md"
+            test -f "$target/.opencode/opencode.json"
+            grep -qxF '.opencode/opencode.json' "$target/.alice/.gitignore"
             workspace-cleanup-reduced "$target" > /dev/null
             test -f "$target/keep.txt"
             test -f "$target/.bob/rules/keep.md"
+            # Kept opencode rule survives; the config is regenerated for it
+            # (still rules-triggered) and the dropped rule is gone.
+            test -f "$target/.opencode/rule/keep-oc.md"
+            test -f "$target/.opencode/opencode.json"
+            grep -q '"instructions":\[.*"\.opencode/rule/keep-oc\.md"' "$target/.opencode/opencode.json"
             test ! -e "$target/drop.txt"
             test ! -e "$target/.bob/rules/drop.md"
             test ! -e "$target/.bob/skills/old-skill"
             test ! -e "$target/.bob/skills"
             test ! -e "$target/.bob/mcp.json"
             test ! -e "$target/.local/bin/rg"
+            test ! -e "$target/.opencode/rule/drop-oc.md"
             # Agent-namespace assets are removed and de-ignored when no
             # longer declared.
             test ! -e "$target/.bob/rules/agent-rule.md"
@@ -2138,6 +2267,124 @@ PYEOF
             echo "PASS: alice-clean-cli verified"
             touch $out
           '';
+        }
+        # The opencode-registration check drives the packaged OpenCode CLI,
+        # which is only built for x86_64-linux (Bun-compiled ELF).
+        // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+
+          # ------------------------------------------------------------------
+          # opencode-registration
+          #
+          # Provisions the wsOpenCodeRegistration fixture — skills, rules,
+          # and MCP servers declared once through workspace.opencode.* and
+          # once through workspace.agent.* fanned out via
+          # workspace.harnesses — into a temporary target, then verifies
+          # the deployment against the REAL OpenCode CLI (1.19.5):
+          #
+          #   - `opencode mcp list` reports every provisioned MCP server
+          #     by name (the stdio commands fail the handshake instantly
+          #     and the remote host does not resolve; offline every server
+          #     still lists with a failed status and the command exits 0);
+          #   - `opencode debug skill` reports both skills with locations
+          #     under the provisioned .opencode/skills/;
+          #   - `opencode debug config` resolves alice's generated
+          #     .opencode/opencode.json: both rule paths in `instructions`
+          #     (sorted) and both stdio servers with exact command arrays
+          #     and environment, plus the remote url (header values are
+          #     redacted by the CLI itself — only names are asserted);
+          #   - replaying a fixture server through `opencode mcp add` in
+          #     the scratch HOME yields a server entry structurally
+          #     identical to the one alice rendered (OpenCode's own
+          #     storage format);
+          #   - the generated config sits at .opencode/opencode.json and
+          #     no root opencode.json exists.
+          #
+          # OpenCode runs offline with a scratch HOME (it needs a
+          # writable home for its state locks under
+          # ~/.local/state/opencode) and reads the project config by
+          # walking up from the cwd, so the check cds into the target.
+          # ------------------------------------------------------------------
+          opencode-registration =
+            let ws = mkEngine {} "oc-reg" wsOpenCodeRegistration; in
+            pkgs.runCommand "opencode-registration" {
+              nativeBuildInputs = [ ws self.packages.${system}.opencode pkgs.python3 ];
+            } ''
+              set -euo pipefail
+              target=$(mktemp -d)
+              scratch=$(mktemp -d)
+              export HOME="$scratch"
+              cd "$target"
+
+              workspace-oc-reg "$target" > /dev/null
+
+              # File placement: alice's generated config lives inside the
+              # .opencode/ tree; no root opencode.json is created.
+              test -f "$target/.opencode/opencode.json"
+              test ! -e "$target/opencode.json"
+
+              # Skills and rules at the loader's canonical paths, deployed
+              # by both declaration syntaxes, nested files included.
+              test -f "$target/.opencode/skills/my-skill/SKILL.md"
+              test -f "$target/.opencode/skills/my-skill/references/nested.md"
+              test -f "$target/.opencode/skills/agent-skill/SKILL.md"
+              test -f "$target/.opencode/skills/agent-skill/references/nested.md"
+              grep -q 'namespaced rule text' "$target/.opencode/rule/namespaced-rule.md"
+              grep -q 'agent rule text'     "$target/.opencode/rule/agent-rule.md"
+
+              # MCP registration, reported by the real OpenCode CLI.
+              list=$(opencode mcp list)
+              printf '%s\n' "$list" | grep -qF 'namespaced-server'
+              printf '%s\n' "$list" | grep -qF 'agent-server'
+              printf '%s\n' "$list" | grep -qF 'remote-server'
+
+              # Skills and config as loaded by the real OpenCode.
+              opencode debug skill > skills.json
+              opencode debug config > config.json
+              python3 - skills.json config.json <<'PYEOF'
+import json, sys
+skills = json.load(open(sys.argv[1]))
+by_name = {s["name"]: s for s in skills}
+for name in ("my-skill", "agent-skill"):
+    assert name in by_name, "skill %s not loaded: %r" % (name, sorted(by_name))
+    # debug skill reports absolute locations.
+    assert by_name[name]["location"].endswith(
+        ".opencode/skills/%s/SKILL.md" % name), by_name[name]["location"]
+config = json.load(open(sys.argv[2]))
+assert config["instructions"] == [
+    ".opencode/rule/agent-rule.md",
+    ".opencode/rule/namespaced-rule.md",
+], config["instructions"]
+assert config["mcp"]["namespaced-server"] == {
+    "type": "local",
+    "command": ["/bin/sh", "-c", "exit 1"],
+    "environment": {"OC_NAMESPACED": "yes"},
+}, config["mcp"]["namespaced-server"]
+assert config["mcp"]["agent-server"] == {
+    "type": "local",
+    "command": ["/bin/sh", "-c", "exit 1"],
+    "environment": {"OC_AGENT": "yes"},
+}, config["mcp"]["agent-server"]
+assert config["mcp"]["remote-server"]["url"] == "https://example.invalid/mcp"
+# Header values are redacted by debug config; the name survives.
+assert "Authorization" in config["mcp"]["remote-server"]["headers"]
+assert config["mcp"]["remote-server"]["headers"]["Authorization"] != "Bearer oc-secret"
+print("debug skill + debug config assertions OK")
+PYEOF
+
+              # Round-trip: OpenCode's own `mcp add` writes the same server
+              # structure alice rendered into .opencode/opencode.json.
+              opencode mcp add namespaced-server --env OC_NAMESPACED=yes -- /bin/sh -c 'exit 1' > /dev/null
+              python3 - "$target/.opencode/opencode.json" "$scratch/.config/opencode/opencode.jsonc" <<'PYEOF'
+import json, sys
+alice = json.load(open(sys.argv[1]))["mcp"]["namespaced-server"]
+oc = json.load(open(sys.argv[2]))["mcp"]["namespaced-server"]
+assert alice == oc, "structure mismatch:\nalice:     %r\nopencode: %r" % (alice, oc)
+print("opencode mcp add output matches alice's rendering")
+PYEOF
+
+              echo "PASS: opencode-registration verified"
+              touch $out
+            '';
         }
       );
 
