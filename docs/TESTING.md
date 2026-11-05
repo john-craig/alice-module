@@ -29,6 +29,19 @@ Exit code: 0
 
 ---
 
+## Engine option checks
+
+Checks for option-level behavior that is not cleanup-related — entry
+coercions, the agent namespace fan-out, and the print serialisation — run as
+part of TEST 1 as well.
+
+| Check | Scenario | Passes when |
+|---|---|---|
+| `bare-path-entries` | declare `workspace.file` and `workspace.bob.skills` entries as bare paths (through `utils.repo` on the `checks/fixtures/skill-repo` fixture) alongside explicit `{ source = …; }` forms | the bare-path deployments are byte-identical to the explicit ones, nested files included |
+| `agent-print-sections` | run the print derivation on a workspace mixing `workspace.agent.*` assets with a `workspace.bob.*` rule | the output carries an `agent` section (rules, skills, `mcpServers` rendered per target harness, e.g. `agent.mcpServers.bob.<server>`) and a `harnesses = [ "bob" ]` section |
+
+---
+
 ## Cleanup reconciliation checks
 
 The cleanup behavior (deployed-state lock + orphan removal on
@@ -58,7 +71,7 @@ nix build -L --no-link .#checks.x86_64-linux.cleanup-preserves-modified
 
 | Check | Scenario | Passes when |
 |---|---|---|
-| `cleanup-removes-orphans` | switch `cleanup-full` → `cleanup-reduced` | dropped assets are gone, kept assets remain, lock names `cleanup-reduced` |
+| `cleanup-removes-orphans` | switch `cleanup-full` → `cleanup-reduced` (the full config also declares `workspace.agent.rules`/`skills` with `workspace.harnesses = [ "bob" ]`) | dropped assets are gone, kept assets remain, agent-namespace assets are removed and de-ignored with the rest, lock names `cleanup-reduced` |
 | `cleanup-preserves-modified` | modify a file, then switch to the reduced config | the modified orphan survives with a `preserved modified orphan` warning; a second switch with `--force` removes it |
 | `cleanup-baseline-adoption` | pre-create a file alice will overwrite, then switch to an empty config | the file is flagged `A` in the baseline lock, preserved as an orphan, and removed by `--force` |
 | `cleanup-dry-run` | switch with `--dry-run` | `would remove …` is printed; tree, lock, and ignore file are byte-identical afterwards |
@@ -99,6 +112,49 @@ locations the engine probes — which is what the skip check relies on.
 | `gcroot-graceful-skip` | provision with no `nix-store` reachable | the run succeeds, prints the informational note, creates no root, and omits the ignore line |
 | `gcroot-dry-run` | `--dry-run` with the mock on `PATH` | `would register .alice/gcroot` is printed, the mock is never invoked, and no `.alice/` appears |
 | `gcroot-repoint` | switch `cleanup-full` → `cleanup-reduced` with the mock | the symlink target changes to the new script output, the mock sees one call per run, repeated runs keep it stable |
+
+---
+
+## Bob registration check
+
+`checks.x86_64-linux.bob-registration` provisions a fixture workspace with
+skills, rules, and stdio MCP servers — declared once through the
+`workspace.bob.*` namespace and once through `workspace.agent.*` with
+`workspace.harnesses = [ "bob" ];` — into a temporary target, then asks the
+**real Bob CLI** (`packages.bob`, `@ibm/bob` 2.0.9) what it sees there.
+
+### Pinned inspection surface (`@ibm/bob` 2.0.9)
+
+Empirically pinned against the packaged CLI — offline, no `BOB_API_KEY`,
+fresh `HOME` (Bob needs a writable home because it creates
+`~/.bob/settings`):
+
+| Command | Reports | Notes |
+|---|---|---|
+| `bob --version` | `2.0.9 / commit: …` | smoke: the ESM entry loads under node 22 |
+| `bob mcp -w <dir> list` | every server in `<dir>/.bob/mcp.json`, one per line: `<name>: <command> <args…> \| enabled \| stdio \| workspace` | `-w` must precede the subcommand; an empty or unparsable config degrades to `No MCP servers configured` (exit 0) |
+| `bob mcp -w <dir> add <name> <cmd> [-- <args…>]` | writes `<dir>/.bob/mcp.json` in exactly the `{"mcpServers": …}` shape alice renders | round-trip proof of the file format |
+
+`bob run`, `bob chat`, and `bob acp` all require `BOB_API_KEY` before any
+session state is built (`Error: Bob API key is required.`), so they cannot
+serve as check commands, and no 2.0.9 command lists skills or rules. Their
+registration contract comes from Bob's own loader code (`dist/bob.js`):
+
+- **Skills** — `WorkspaceSkillsManager` watches `.bob/skills` (plus
+  `.bob/plugins/*/skills`, `.agents/skills`, `.claude/skills`, and the
+  global `~/.bob` / `~/.agents` / `~/.claude` trees). A skill is a
+  directory containing `SKILL.md`; its name is the directory name.
+- **Rules** — `RuleLoader` reads `AGENTS.md` at the workspace root and
+  every file under `.bob/rules/` recursively (depth ≤ 5, name-sorted,
+  skipping `.DS_Store` / `Thumbs.db` / `.gitkeep` / `.gitignore` /
+  `.bobignore`) as common rules, plus `.bob/rules-<mode>/` trees as
+  mode-specific rules.
+- **MCP servers** — `.bob/mcp.json` holds a `mcpServers` map; Bob's own
+  `mcp add` writes the same structure alice's renderer emits.
+
+| Check | Scenario | Passes when |
+|---|---|---|
+| `bob-registration` | provision the fixture into a temp target, run `bob mcp -w <target> list`, and replay the same servers through `bob mcp add` in a scratch dir | every provisioned MCP server is reported with its command, args, `enabled`, `stdio`, and `workspace` scope; Bob's own `mcp add` output is structurally identical to alice's `.bob/mcp.json`; both skills and both rules sit at the loader's canonical paths with the expected content |
 
 ---
 

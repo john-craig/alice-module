@@ -162,8 +162,15 @@
           # ------------------------------------------------------------------
           alice = pkgs.callPackage ./packages/alice {
             inherit pkgs;
-            workspacesModule = ./modules/workspaces.nix;
+            workspacesDir = ./modules;
           };
+
+          # ------------------------------------------------------------------
+          # bob — the @ibm/bob harness CLI (Bob Shell).  Used by flake
+          # checks to verify alice-deployed .bob/ assets are registered,
+          # and usable directly:  nix run .#bob -- --version
+          # ------------------------------------------------------------------
+          bob = pkgs.callPackage ./packages/bob { };
 
           # ------------------------------------------------------------------
           # clinotes — hermetic build of the clinotes MCP server (project
@@ -326,6 +333,64 @@
             }
           '';
 
+          # Inline workspace for the bare-path-entries check.  The fixture
+          # "repo" is a real directory in the flake source, referenced via
+          # utils.repo with bare-path entries alongside the explicit
+          # { source = …; } forms to prove both deploy identically.
+          wsBarePathEntries = pkgs.writeText "ws-bare-path-entries.nix" ''
+            { pkgs, utils, workspaces }:
+            let skill-repo = ${./checks/fixtures/skill-repo}; in
+            { workspaces."test-ws" = {
+                workspace.file."data.txt" = utils.repo skill-repo "skills/my-skill/SKILL.md";
+                workspace.file."wrapped.txt" = { source = utils.repo skill-repo "skills/my-skill/SKILL.md"; };
+                workspace.bob.skills."my-generic-skill" = utils.repo skill-repo "skills/my-skill";
+                workspace.bob.skills."explicit-skill" = { source = utils.repo skill-repo "skills/my-skill"; };
+                workspace.bob.skills."text-skill/SKILL.md" = "inline text skill\n";
+              }; }
+          '';
+
+          # Inline workspace for the agent-print-sections check: agent
+          # assets plus a harness-namespace entry, so the print output's
+          # agent and harnesses sections carry non-trivial content.
+          wsPrintAgent = pkgs.writeText "ws-print-agent.nix" ''
+            { pkgs, utils, workspaces }:
+            { workspaces."test-ws" = {
+                workspace.harnesses = [ "bob" ];
+                workspace.agent.rules."agent-rule.md" = "agent rule\n";
+                workspace.agent.skills."agent-skill/SKILL.md" = "agent skill\n";
+                workspace.agent.mcpServers."agent-server" = {
+                  command = "npx";
+                  args    = [ "-y" "agent-server" ];
+                };
+                workspace.bob.rules."bob-rule.md" = "bob rule\n";
+              }; }
+          '';
+
+          # Fixture workspace for the bob-registration check.  Skills,
+          # rules, and stdio MCP servers are declared once through the
+          # workspace.bob.* namespace and once through workspace.agent.*
+          # fanned out via workspace.harnesses, so the check can ask the
+          # real Bob CLI about both deployment paths at once.
+          wsBobRegistration = pkgs.writeText "ws-bob-registration.nix" ''
+            { pkgs, utils, workspaces }:
+            let skill-repo = ${./checks/fixtures/skill-repo}; in
+            { workspaces."bob-reg" = {
+                workspace.bob.skills."my-skill" = utils.repo skill-repo "skills/my-skill";
+                workspace.bob.rules."namespaced-rule.md" = "namespaced rule text\n";
+                workspace.bob.mcpServers.namespaced-server = {
+                  command = "npx";
+                  args    = [ "-y" "namespaced-server" ];
+                };
+                workspace.harnesses = [ "bob" ];
+                workspace.agent.skills."agent-skill" = utils.repo skill-repo "skills/my-skill";
+                workspace.agent.rules."agent-rule.md" = "agent rule text\n";
+                workspace.agent.mcpServers.agent-server = {
+                  command = "node";
+                  args    = [ "agent-server.js" ];
+                };
+              }; }
+          '';
+
           # Inline workspace exercising every new harness namespace.  The
           # piagent skill uses a writeTextDir store path so the directory-copy
           # provisioning path is exercised alongside plain text entries.
@@ -434,6 +499,9 @@
             workspace.bob.skills."old-skill/SKILL.md" = "old skill\n";
             workspace.bob.mcpServers."s1" = { command = "npx"; };
             workspace.packages = [ pkgs.ripgrep ];
+            workspace.harnesses = [ "bob" ];
+            workspace.agent.rules."agent-rule.md" = "agent rule\n";
+            workspace.agent.skills."agent-skill/SKILL.md" = "agent skill\n";
           '';
 
           cleanupReduced = mkCleanupWs "cleanup-reduced.nix" "cleanup-reduced" ''
@@ -477,7 +545,7 @@
 
           aliceWithMockNix = pkgs.callPackage ./packages/alice {
             pkgs = pkgs // { nix = cleanupMockNix; };
-            workspacesModule = ./modules/workspaces.nix;
+            workspacesDir = ./modules;
           };
 
           cleanupCheckInputs = [
@@ -817,6 +885,150 @@
             '';
 
           # ------------------------------------------------------------------
+          # bare-path-entries
+          #
+          # File entries accept a bare Nix path (coerced to { source = …; }):
+          # a bare directory deploys its whole tree, a bare file deploys
+          # verbatim, and both are byte-identical to the explicit
+          # { source = …; } form.  The directory case is exercised through
+          # utils.repo against a fixture repo, matching the documented
+          # one-liner for deploying a skill tree from an external repository.
+          # ------------------------------------------------------------------
+          bare-path-entries =
+            let ws = mkEngine {} "test-ws" wsBarePathEntries; in
+            pkgs.runCommand "bare-path-entries" {
+              nativeBuildInputs = [ ws pkgs.diffutils ];
+            } ''
+              target=$(mktemp -d)
+              workspace-test-ws "$target"
+
+              fail() { echo "FAIL: $1"; exit 1; }
+
+              # Bare directory path deploys the whole tree
+              [ -f "$target/.bob/skills/my-generic-skill/SKILL.md" ]                || fail "bare-path skill SKILL.md missing"
+              [ -f "$target/.bob/skills/my-generic-skill/references/nested.md" ]    || fail "bare-path nested skill file missing"
+              grep -q "Fixture skill" "$target/.bob/skills/my-generic-skill/SKILL.md" || fail "bare-path skill content wrong"
+
+              # Bare path and explicit source form deploy identical trees
+              diff -r "$target/.bob/skills/my-generic-skill" "$target/.bob/skills/explicit-skill" \
+                || fail "bare-path and explicit-source skill trees differ"
+
+              # Bare file path deploys verbatim, identical to explicit source
+              cmp -s "$target/data.txt" "$target/wrapped.txt"                       || fail "bare-path and explicit-source file entries differ"
+              grep -q "Fixture skill" "$target/data.txt"                            || fail "bare-path file content wrong"
+
+              # Inline text entries still work
+              grep -q "inline text skill" "$target/.bob/skills/text-skill/SKILL.md" || fail "text entry content wrong"
+
+              echo "PASS: bare-path-entries verified"
+              touch $out
+            '';
+
+          # ------------------------------------------------------------------
+          # agent-print-sections
+          #
+          # The print derivation serialises the agent namespace and the
+          # harness list: an `agent` section with rules, skills, and
+          # per-target-harness rendered mcpServers, plus a `harnesses`
+          # section listing the fan-out targets.
+          # ------------------------------------------------------------------
+          agent-print-sections =
+            let ws = mkEngine {} "test-ws" wsPrintAgent; in
+            pkgs.runCommand "agent-print-sections" {
+              nativeBuildInputs = [ ws.print pkgs.gnugrep ];
+            } ''
+              set -euo pipefail
+              out_file=$(mktemp)
+              workspace-test-ws-print "$out_file"
+
+              fail() { echo "FAIL: $1"; exit 1; }
+
+              grep -q 'agent = {'        "$out_file" || fail "agent section missing"
+              grep -q 'harnesses = '     "$out_file" || fail "harnesses section missing"
+              grep -qF '"bob"'           "$out_file" || fail "harnesses does not list bob"
+              grep -q 'agent-rule.md'    "$out_file" || fail "agent rule missing"
+              grep -q 'agent-skill/SKILL.md' "$out_file" || fail "agent skill missing"
+              grep -q 'agent-server'     "$out_file" || fail "agent mcp server missing"
+              # Agent mcpServers are keyed by target harness inside the
+              # agent section.
+              grep -A6 'agent = {' "$out_file" | grep -q 'bob = {' \
+                || fail "agent mcpServers not keyed by target harness"
+              # Harness-namespace sections are still present.
+              grep -q 'bob-rule.md'      "$out_file" || fail "bob namespace rule missing"
+
+              echo "PASS: agent-print-sections verified"
+              touch $out
+            '';
+
+          # ------------------------------------------------------------------
+          # bob-registration
+          #
+          # Provisions the wsBobRegistration fixture — skills, rules, and
+          # stdio MCP servers declared once through workspace.bob.* and
+          # once through workspace.agent.* fanned out via
+          # workspace.harnesses — into a temporary target, then verifies
+          # the deployment against the REAL Bob CLI (@ibm/bob 2.0.9):
+          #
+          #   - `bob mcp -w <target> list` reports every provisioned MCP
+          #     server with its command, args, enabled state, stdio
+          #     transport, and workspace scope;
+          #   - replaying the same servers through `bob mcp add` in a
+          #     scratch directory yields a .bob/mcp.json structurally
+          #     identical to the one alice rendered (Bob's own storage
+          #     format);
+          #   - skills and rules sit at the loader's canonical paths with
+          #     the fixture content (Bob 2.0.9 offers no non-authenticating
+          #     skills/rules listing; see docs/TESTING.md).
+          #
+          # Bob runs offline with no BOB_API_KEY and a scratch HOME (it
+          # needs a writable home because it creates ~/.bob/settings).
+          # ------------------------------------------------------------------
+          bob-registration =
+            let ws = mkEngine {} "bob-reg" wsBobRegistration; in
+            pkgs.runCommand "bob-registration" {
+              nativeBuildInputs = [ ws self.packages.${system}.bob pkgs.python3 ];
+            } ''
+              set -euo pipefail
+              target=$(mktemp -d)
+              scratch=$(mktemp -d)
+              export HOME=$(mktemp -d)
+              unset BOB_API_KEY
+
+              workspace-bob-reg "$target" > /dev/null
+
+              # Skills at Bob's canonical loader paths (a skill is a
+              # directory containing SKILL.md), deployed by both
+              # declaration syntaxes, nested files included.
+              test -f "$target/.bob/skills/my-skill/SKILL.md"
+              test -f "$target/.bob/skills/my-skill/references/nested.md"
+              test -f "$target/.bob/skills/agent-skill/SKILL.md"
+              test -f "$target/.bob/skills/agent-skill/references/nested.md"
+              grep -q 'namespaced rule text' "$target/.bob/rules/namespaced-rule.md"
+              grep -q 'agent rule text'     "$target/.bob/rules/agent-rule.md"
+
+              # MCP registration, reported by the real Bob CLI.
+              list=$(bob mcp -w "$target" list)
+              printf '%s\n' "$list" | grep -qF 'namespaced-server: npx -y namespaced-server | enabled | stdio | workspace'
+              printf '%s\n' "$list" | grep -qF 'agent-server: node agent-server.js | enabled | stdio | workspace'
+              test "$(printf '%s\n' "$list" | grep -c '| enabled |')" -eq 2
+
+              # Round-trip: Bob's own `mcp add` writes the same structure
+              # alice rendered into .bob/mcp.json.
+              bob mcp -w "$scratch" add namespaced-server npx -- -y namespaced-server > /dev/null
+              bob mcp -w "$scratch" add agent-server node -- agent-server.js > /dev/null
+              python3 - "$target/.bob/mcp.json" "$scratch/.bob/mcp.json" <<'PYEOF'
+import json, sys
+alice = json.load(open(sys.argv[1]))
+bobs = json.load(open(sys.argv[2]))
+assert alice == bobs, "structure mismatch:\nalice: %r\nbob:   %r" % (alice, bobs)
+print("bob mcp add output matches alice's mcp.json")
+PYEOF
+
+              echo "PASS: bob-registration verified"
+              touch $out
+            '';
+
+          # ------------------------------------------------------------------
           # codex-http-mcp-rejected
           #
           # workspace.codex.mcpServers with a url (HTTP) entry must throw at
@@ -1091,7 +1303,7 @@
 
               aliceWithMockNix = pkgs.callPackage ./packages/alice {
                 pkgs = pkgs // { nix = mockNix; };
-                workspacesModule = ./modules/workspaces.nix;
+                workspacesDir = ./modules;
               };
             in
             pkgs.runCommand "alice-init-from-flake-creates-file" {
@@ -1400,6 +1612,10 @@
             test -f "$target/.bob/skills/old-skill/SKILL.md"
             test -f "$target/.bob/mcp.json"
             test -L "$target/.local/bin/rg"
+            # Agent-namespace assets deploy through the same machinery.
+            test -f "$target/.bob/rules/agent-rule.md"
+            test -f "$target/.bob/skills/agent-skill/SKILL.md"
+            grep -qxF '.bob/skills/agent-skill/SKILL.md' "$target/.alice/.gitignore"
             workspace-cleanup-reduced "$target" > /dev/null
             test -f "$target/keep.txt"
             test -f "$target/.bob/rules/keep.md"
@@ -1409,6 +1625,11 @@
             test ! -e "$target/.bob/skills"
             test ! -e "$target/.bob/mcp.json"
             test ! -e "$target/.local/bin/rg"
+            # Agent-namespace assets are removed and de-ignored when no
+            # longer declared.
+            test ! -e "$target/.bob/rules/agent-rule.md"
+            test ! -e "$target/.bob/skills/agent-skill"
+            ! grep -qxF '.bob/skills/agent-skill/SKILL.md' "$target/.alice/.gitignore"
             test "$(awk -F'\t' '$1=="workspace"{print $2}' "$target/.alice/workspace.lock")" = "cleanup-reduced"
             echo "PASS: cleanup-removes-orphans verified"
             touch $out

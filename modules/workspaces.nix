@@ -73,6 +73,17 @@
 #       workspace.hermes.skills."MySkill/SKILL.md" = { … };
 #       workspace.hermes.mcpServers.my-server.command = "npx";
 #
+#       # Agent namespace — harness-neutral assets fanned out to every
+#       # harness listed in workspace.harnesses (currently: bob).  The two
+#       # declarations below produce the identical
+#       # .bob/skills/my-generic-skill/SKILL.md tree:
+#       workspace.harnesses = [ "bob" ];
+#       workspace.agent.skills."my-generic-skill" = utils.repo my-repo "skills/my-skill";
+#       # …is equivalent to:
+#       workspace.bob.skills."my-generic-skill" = utils.repo my-repo "skills/my-skill";
+#       # agent rules and MCP servers fan out the same way; agent servers
+#       # merge with each target harness's own into its single config file.
+#
 #       workspace.packages = [ pkgs.ripgrep ];
 #     };
 #   }
@@ -80,7 +91,13 @@
 # `utils.root relPath`       resolves a path relative to the flake root.
 # `utils.repo repo relPath`  resolves a path inside an externally fetched repo.
 #
-{ pkgs, flakeRoot, nativeOverride ? null }:
+# `nativeOverride`    (optional) forces workspace.native (CLI --native /
+#                     --non-native); null defers to the module value.
+# `harnessesOverride` (optional) forces workspace.harnesses (CLI
+#                     --harness, repeatable); null defers to the module
+#                     value.  Mirrors nativeOverride.
+#
+{ pkgs, flakeRoot, nativeOverride ? null, harnessesOverride ? null }:
 
 let
   lib = pkgs.lib;
@@ -112,9 +129,20 @@ let
     };
   };
 
-  # Coerce a plain string into { text = s; } so the shorthand still works.
+  # Coerce shorthand entry values into the fileEntry submodule:
+  #
+  #   a bare path   → { source = <path>; }
+  #   a bare string → { text = <string>; }
+  #   an attrset    → used as-is
+  #
+  # The path coercion MUST be the outer layer: types.lines checks
+  # isStringLike, which also accepts paths, so a path that reaches the lines
+  # coercion would land in `text` as a path value and fail much later with a
+  # confusing error.  coercedTo passes values that do not match its from-type
+  # through unchanged, so strings and attrsets never hit the path coercion.
   coercedFileEntry =
-    lib.types.coercedTo lib.types.lines (s: { text = s; }) fileEntryType;
+    lib.types.coercedTo lib.types.path (p: { source = p; })
+      (lib.types.coercedTo lib.types.lines (s: { text = s; }) fileEntryType);
 
   # ---------------------------------------------------------------------------
   # mcpServerType — submodule for a single MCP server declaration.
@@ -167,8 +195,11 @@ let
         default     = [];
         description = ''
           Tool names that are auto-approved without user confirmation.
-          Only supported by workspace.bob.mcpServers; setting it under any
-          other harness namespace fails evaluation.
+          Only supported by harnesses whose module sets supportsAlwaysAllow
+          (currently workspace.bob.mcpServers, directly or via
+          workspace.agent.mcpServers with Bob targeted in
+          workspace.harnesses); setting it for any other harness fails
+          evaluation.
         '';
       };
     };
@@ -187,65 +218,77 @@ let
   #   mcpTarget     MCP configuration file rendered from mcpServers.
   #   renderer      entry in mcpRenderers used for this harness.
   # ---------------------------------------------------------------------------
-  harnesses = {
-    bob = {
-      title       = "Bob";
-      rulesMode   = "directory";
-      rulesTarget = ".bob/rules/";
-      skillsTarget = ".bob/skills/";
-      mcpTarget   = ".bob/mcp.json";
-      renderer    = "bob";
-    };
-    claude = {
-      title       = "Claude Code";
-      rulesMode   = "directory";
-      rulesTarget = ".claude/rules/";
-      skillsTarget = ".claude/skills/";
-      mcpTarget   = ".mcp.json";
-      renderer    = "claude";
-    };
-    opencode = {
-      title       = "OpenCode";
-      rulesMode   = "directory";
-      rulesTarget = ".opencode/rule/";
-      skillsTarget = ".opencode/skills/";
-      mcpTarget   = "opencode.json";
-      renderer    = "opencode";
-    };
-    codex = {
-      title       = "Codex";
-      rulesMode   = "concat";
-      rulesTarget = "AGENTS.md";
-      skillsTarget = ".codex/skills/";
-      mcpTarget   = ".codex/config.toml";
-      renderer    = "codex";
-    };
-    piagent = {
-      title       = "Pi";
-      rulesMode   = "concat";
-      rulesTarget = "AGENTS.md";
-      skillsTarget = ".pi/skills/";
-      mcpTarget   = ".pi/mcp.json";
-      renderer    = "pi";
-    };
-    hermes = {
-      title       = "Hermes";
-      rulesMode   = "concat";
-      rulesTarget = ".hermes.md";
-      skillsTarget = ".hermes/skills/";
-      mcpTarget   = ".hermes/mcp-servers.yaml";
-      renderer    = "hermes";
-    };
+  # Harness modules — extracted harness definitions (modules/harnesses/*.nix).
+  # Each module provides a layout record (`harness`), an MCP entry renderer
+  # (`mcpRenderer`), capability flags (e.g. `supportsAlwaysAllow`), and
+  # option-example fragments.  Migrating a harness means moving its record
+  # into modules/harnesses/ and deleting the inline copy below; the table,
+  # renderer set, and workspace.harnesses enum all follow automatically.
+  # ---------------------------------------------------------------------------
+  harnessModules = {
+    bob = import ./harnesses/bob.nix { inherit lib; };
   };
 
-  # lib.attrNames returns sorted keys, giving a deterministic harness order:
-  # bob, claude, codex, hermes, opencode, piagent.
+  # The layout table: extracted harness modules first, then the harnesses
+  # still defined inline.  lib.attrNames returns sorted keys, giving a
+  # deterministic harness order: bob, claude, codex, hermes, opencode, piagent.
+  harnesses =
+    (lib.mapAttrs (_: m: m.harness) harnessModules)
+    // {
+      claude = {
+        title       = "Claude Code";
+        rulesMode   = "directory";
+        rulesTarget = ".claude/rules/";
+        skillsTarget = ".claude/skills/";
+        mcpTarget   = ".mcp.json";
+        renderer    = "claude";
+      };
+      opencode = {
+        title       = "OpenCode";
+        rulesMode   = "directory";
+        rulesTarget = ".opencode/rule/";
+        skillsTarget = ".opencode/skills/";
+        mcpTarget   = "opencode.json";
+        renderer    = "opencode";
+      };
+      codex = {
+        title       = "Codex";
+        rulesMode   = "concat";
+        rulesTarget = "AGENTS.md";
+        skillsTarget = ".codex/skills/";
+        mcpTarget   = ".codex/config.toml";
+        renderer    = "codex";
+      };
+      piagent = {
+        title       = "Pi";
+        rulesMode   = "concat";
+        rulesTarget = "AGENTS.md";
+        skillsTarget = ".pi/skills/";
+        mcpTarget   = ".pi/mcp.json";
+        renderer    = "pi";
+      };
+      hermes = {
+        title       = "Hermes";
+        rulesMode   = "concat";
+        rulesTarget = ".hermes.md";
+        skillsTarget = ".hermes/skills/";
+        mcpTarget   = ".hermes/mcp-servers.yaml";
+        renderer    = "hermes";
+      };
+    };
+
   harnessNames = lib.attrNames harnesses;
 
   # ---------------------------------------------------------------------------
   # mkHarnessOptions — option block for one harness namespace.
   # ---------------------------------------------------------------------------
-  mkHarnessOptions = name: h: {
+  mkHarnessOptions = name: h:
+    let
+      # Harness-module-specific example fragments (bob gets richer examples
+      # from modules/harnesses/bob.nix; others use the defaults below).
+      examples = (harnessModules.${name} or {}).optionExamples or {};
+    in
+  {
     rules = lib.mkOption {
       type        = lib.types.attrsOf coercedFileEntry;
       default     = {};
@@ -262,14 +305,9 @@ let
           directory.  The attribute name is the relative path beneath
           `${h.rulesTarget}`.
         '';
-      example =
-        if name == "bob" then {
-          "dev-rules/myrules.md" = "# My rule\n";
-          "dev-rules/extra.md"   = { source = ../rules/extra.md; };
-        }
-        else {
-          "my-rules.md" = "# My rule\n";
-        };
+      example = examples.rules or {
+        "my-rules.md" = "# My rule\n";
+      };
     };
 
     skills = lib.mkOption {
@@ -294,21 +332,12 @@ let
         describing the server's transport, command, arguments, environment
         variables, and auto-allowed tools.
       '';
-      example =
-        if name == "bob" then {
-          open-websearch = {
-            command     = "/nix/store/.../bin/npx";
-            args        = [ "-y" "open-websearch@latest" ];
-            env         = { MODE = "stdio"; };
-            alwaysAllow = [ "search" "fetchWebContent" ];
-          };
-        }
-        else {
-          my-server = {
-            command = "npx";
-            args    = [ "-y" "my-server@latest" ];
-          };
+      example = examples.mcpServers or {
+        my-server = {
+          command = "npx";
+          args    = [ "-y" "my-server@latest" ];
         };
+      };
       type = lib.types.attrsOf mcpServerType;
     };
   };
@@ -326,12 +355,15 @@ let
           default     = {};
           description = ''
             Files to create inside the target directory.
-            The attribute name is the relative file path; the value is either
-            a string (inline text) or a submodule with `text` or `source`.
+            The attribute name is the relative file path; the value is a
+            string (inline text), a path (copied verbatim — a directory
+            deploys its whole tree beneath the target path), or a submodule
+            with `text` or `source`.
           '';
           example = {
             "hello.txt"   = "Hello, world!\n";
             "config.yaml" = { source = ./config.yaml; };
+            "assets/logo" = ./assets/logo;
           };
         };
 
@@ -404,6 +436,68 @@ let
             '';
           };
         };
+
+        # -----------------------------------------------------------------
+        # Agent namespace — harness-neutral assets fanned out to every
+        # harness in workspace.harnesses (the extracted harness modules).
+        # -----------------------------------------------------------------
+        agent = {
+          rules = lib.mkOption {
+            type        = lib.types.attrsOf coercedFileEntry;
+            default     = {};
+            description = ''
+              Harness-neutral rule files deployed to every harness listed in
+              `workspace.harnesses`, at each target's rules location —
+              identical to declaring the same entry under each target's own
+              namespace.  Entries accept the same shapes as harness
+              namespaces: inline text, a bare path, or a submodule with
+              `text` or `source`.
+            '';
+            example = { "my-rule.md" = "# My rule\n"; };
+          };
+
+          skills = lib.mkOption {
+            type        = lib.types.attrsOf coercedFileEntry;
+            default     = {};
+            description = ''
+              Harness-neutral skill files deployed to every harness listed
+              in `workspace.harnesses`, under each target's skills directory.
+              A directory-valued entry (e.g. a bare `utils.repo` path)
+              deploys its whole tree beneath
+              `<target's skills directory>/<attribute name>/`.
+            '';
+            example = { "MySkill.md" = "# My skill\n"; };
+          };
+
+          mcpServers = lib.mkOption {
+            type        = lib.types.attrsOf mcpServerType;
+            default     = {};
+            description = ''
+              Harness-neutral MCP servers registered with every harness
+              listed in `workspace.harnesses`, rendered in each target's
+              native configuration format and merged with that harness's own
+              `mcpServers` entries into a single configuration file.  A
+              server name declared both here and under a target harness's
+              own `mcpServers` fails evaluation.
+            '';
+          };
+        };
+
+        harnesses = lib.mkOption {
+          type        = lib.types.listOf
+                          (lib.types.enum (lib.attrNames harnessModules));
+          default     = [];
+          description = ''
+            Harnesses that `workspace.agent.*` assets are deployed to.  The
+            supported values are exactly the extracted harness modules
+            (`modules/harnesses/`) — currently `bob`; migrating another
+            harness into that directory widens this enum automatically.
+            An empty list is only valid when no `workspace.agent.*` assets
+            are declared.  `alice switch --harness <name>` (repeatable)
+            overrides this list for one invocation.
+          '';
+          example = [ "bob" ];
+        };
       }
       // lib.mapAttrs (name: h: mkHarnessOptions name h) harnesses;
   };
@@ -420,88 +514,91 @@ let
   };
 
   # ---------------------------------------------------------------------------
-  # mkMcpServerJson — render a single Bob MCP server entry to its JSON-ready
-  # attrset.  Keyed on `type`, exactly as before the harness-table refactor.
-  # ---------------------------------------------------------------------------
-  mkMcpServerJson = srv:
-    if srv.type != null then
-      { type = srv.type; url = srv.url; }
-      // lib.optionalAttrs (srv.headers     != {}) { headers     = srv.headers; }
-      // lib.optionalAttrs (srv.alwaysAllow != []) { alwaysAllow = srv.alwaysAllow; }
-    else
-      { command = srv.command; }
-      // lib.optionalAttrs (srv.args        != []) { args        = srv.args; }
-      // lib.optionalAttrs (srv.env         != {}) { env         = srv.env; }
-      // lib.optionalAttrs (srv.alwaysAllow != []) { alwaysAllow = srv.alwaysAllow; };
-
-  # ---------------------------------------------------------------------------
   # mcpRenderers — per-harness entry renderers.
   #
-  # For the non-bob harnesses the entry kind is derived from the entry itself:
-  # `url` set → HTTP form, `command` set → stdio form (validateMcpServer
-  # guarantees exactly one is set).  Fields that are empty or null are omitted.
-  # `alwaysAllow` is Bob-only and rejected elsewhere at evaluation time.
+  # Renderers for extracted harnesses come from their harness modules
+  # (modules/harnesses/*.nix); the remaining harnesses are defined inline.
+  # For the non-bob harnesses the entry kind is derived from the entry
+  # itself: `url` set → HTTP form, `command` set → stdio form
+  # (validateMcpServer guarantees exactly one is set).  Fields that are
+  # empty or null are omitted.  `alwaysAllow` is Bob-only and rejected
+  # elsewhere at evaluation time.
   # ---------------------------------------------------------------------------
-  mcpRenderers = {
-    # Bob — unchanged, keyed on `type`.
-    bob = mkMcpServerJson;
+  mcpRenderers =
+    (lib.mapAttrs (_: m: m.mcpRenderer) harnessModules)
+    // {
+      claude = srv:
+        if srv.url != null then
+          { type = "http"; url = srv.url; }
+          // lib.optionalAttrs (srv.headers != {}) { headers = srv.headers; }
+        else
+          { command = srv.command; }
+          // lib.optionalAttrs (srv.args != []) { args = srv.args; }
+          // lib.optionalAttrs (srv.env  != {}) { env  = srv.env; };
 
-    claude = srv:
-      if srv.url != null then
-        { type = "http"; url = srv.url; }
-        // lib.optionalAttrs (srv.headers != {}) { headers = srv.headers; }
-      else
+      # OpenCode — stdio uses `type = "local"` with an argv array named
+      # `command` and `environment` for env vars; HTTP uses `type = "remote"`.
+      opencode = srv:
+        if srv.url != null then
+          { type = "remote"; url = srv.url; }
+          // lib.optionalAttrs (srv.headers != {}) { headers = srv.headers; }
+        else
+          { type = "local"; command = [ srv.command ] ++ srv.args; }
+          // lib.optionalAttrs (srv.env != {}) { environment = srv.env; };
+
+      # Codex — stdio only (TOML tables; HTTP entries are rejected at
+      # evaluation time by validateMcpServer).
+      codex = srv:
         { command = srv.command; }
         // lib.optionalAttrs (srv.args != []) { args = srv.args; }
         // lib.optionalAttrs (srv.env  != {}) { env  = srv.env; };
 
-    # OpenCode — stdio uses `type = "local"` with an argv array named
-    # `command` and `environment` for env vars; HTTP uses `type = "remote"`.
-    opencode = srv:
-      if srv.url != null then
-        { type = "remote"; url = srv.url; }
-        // lib.optionalAttrs (srv.headers != {}) { headers = srv.headers; }
-      else
-        { type = "local"; command = [ srv.command ] ++ srv.args; }
-        // lib.optionalAttrs (srv.env != {}) { environment = srv.env; };
+      # Pi — "matches other MCP clients": stdio command/args/env, HTTP url/headers.
+      pi = srv:
+        if srv.url != null then
+          { url = srv.url; }
+          // lib.optionalAttrs (srv.headers != {}) { headers = srv.headers; }
+        else
+          { command = srv.command; }
+          // lib.optionalAttrs (srv.args != []) { args = srv.args; }
+          // lib.optionalAttrs (srv.env  != {}) { env  = srv.env; };
 
-    # Codex — stdio only (TOML tables; HTTP entries are rejected at
-    # evaluation time by validateMcpServer).
-    codex = srv:
-      { command = srv.command; }
-      // lib.optionalAttrs (srv.args != []) { args = srv.args; }
-      // lib.optionalAttrs (srv.env  != {}) { env  = srv.env; };
-
-    # Pi — "matches other MCP clients": stdio command/args/env, HTTP url/headers.
-    pi = srv:
-      if srv.url != null then
-        { url = srv.url; }
-        // lib.optionalAttrs (srv.headers != {}) { headers = srv.headers; }
-      else
-        { command = srv.command; }
-        // lib.optionalAttrs (srv.args != []) { args = srv.args; }
-        // lib.optionalAttrs (srv.env  != {}) { env  = srv.env; };
-
-    # Hermes — YAML fragment under `mcp_servers`.
-    hermes = srv:
-      if srv.url != null then
-        { url = srv.url; }
-        // lib.optionalAttrs (srv.headers != {}) { headers = srv.headers; }
-      else
-        { command = srv.command; }
-        // lib.optionalAttrs (srv.args != []) { args = srv.args; }
-        // lib.optionalAttrs (srv.env  != {}) { env  = srv.env; };
-  };
+      # Hermes — YAML fragment under `mcp_servers`.
+      hermes = srv:
+        if srv.url != null then
+          { url = srv.url; }
+          // lib.optionalAttrs (srv.headers != {}) { headers = srv.headers; }
+        else
+          { command = srv.command; }
+          // lib.optionalAttrs (srv.args != []) { args = srv.args; }
+          // lib.optionalAttrs (srv.env  != {}) { env  = srv.env; };
+    };
 
   # ---------------------------------------------------------------------------
-  # validateMcpServer — evaluation-time validation for non-bob harnesses.
-  # Returns an attrset of nulls, or throws with a message naming the entry.
+  # supportsAlwaysAllow — whether a harness accepts the alwaysAllow tool list
+  # on MCP servers (data-driven from the harness modules).  The error message
+  # below names every supporting namespace.
   # ---------------------------------------------------------------------------
-  validateMcpServer = wsName: harnessName: serverName: srv:
-    if harnessName == "bob" then null
+  supportsAlwaysAllow = hName:
+    (harnessModules.${hName} or {}).supportsAlwaysAllow or false;
+
+  alwaysAllowSupporters =
+    lib.concatStringsSep ", "
+      (map (n: "workspace.${n}.mcpServers")
+        (lib.attrNames (lib.filterAttrs (_: m: m.supportsAlwaysAllow or false)
+          harnessModules)));
+
+  # ---------------------------------------------------------------------------
+  # validateMcpServer — evaluation-time validation for harnesses without
+  # alwaysAllow support.  `optionPath` names the declaring option (a harness
+  # namespace or the agent namespace with its fan-out target); `harnessName`
+  # is the harness whose renderer constraints apply.  Returns an attrset of
+  # nulls, or throws with a message naming the entry.
+  # ---------------------------------------------------------------------------
+  validateMcpServer = wsName: optionPath: harnessName: srv:
+    if supportsAlwaysAllow harnessName then null
     else
       let
-        optionPath = "workspace.${harnessName}.mcpServers.\"${serverName}\"";
         fail = condition: message:
           if condition
           then throw "alice workspace '${wsName}': ${message}"
@@ -517,7 +614,7 @@ let
 
         _checkAlwaysAllow = fail (srv.alwaysAllow != [])
           "${optionPath} sets alwaysAllow, which is only supported by \
-           workspace.bob.mcpServers. Remove alwaysAllow from this entry.";
+           ${alwaysAllowSupporters}. Remove alwaysAllow from this entry.";
 
         _checkCodexHttp = fail (harnessName == "codex" && srv.url != null)
           "${optionPath} sets url, but the Codex TOML configuration \
@@ -611,6 +708,10 @@ let
   # by both buildProvisionDrv and buildPrintDrv:
   #
   #   validation.duplicateCheck — null, or a throw naming duplicate targets
+  #   validation.agentHarnesses — null, or a throw naming workspace.agent and
+  #                              workspace.harnesses when assets lack targets
+  #   validation.agentConcat    — null, or a throw when agent rules target a
+  #                              concat-mode harness (not yet supported)
   #   validation.mcpServers     — list of per-server validation attrsets
   # ---------------------------------------------------------------------------
   assembleFiles = wsName: cfg:
@@ -654,14 +755,29 @@ let
         ++ lib.mapAttrsToList (k: _:
              { path = "${h.skillsTarget}${k}"; origin = "workspace.${hName}.skills.\"${k}\""; })
              cfg.${hName}.skills
-        ++ lib.optionals (cfg.${hName}.mcpServers != {})
-             [ { path = h.mcpTarget; origin = "workspace.${hName}.mcpServers"; } ]
+        ++ lib.optionals (effectiveMcp hName != {})
+             [ { path = h.mcpTarget; origin = mcpOrigin hName; } ]
       ) harnessNames;
+
+      # Agent-namespace claims at each selected harness's targets.  MCP
+      # claims are folded into harnessClaims via effectiveMcp so each
+      # harness's config file is claimed exactly once, merge-aware.
+      agentClaims = lib.concatMap (hName:
+        let h = harnesses.${hName}; in
+        (if h.rulesMode == "directory" then
+           lib.mapAttrsToList (k: _:
+             { path = "${h.rulesTarget}${k}"; origin = "workspace.agent.rules.\"${k}\" (→ ${hName})"; })
+             cfg.agent.rules
+         else [])
+        ++ lib.mapAttrsToList (k: _:
+             { path = "${h.skillsTarget}${k}"; origin = "workspace.agent.skills.\"${k}\" (→ ${hName})"; })
+             cfg.agent.skills
+      ) agentTargets;
 
       claimsByPath = lib.foldl'
         (acc: c: acc // { ${c.path} = (acc.${c.path} or []) ++ [ c.origin ]; })
         {}
-        (fileClaims ++ harnessClaims ++ concatClaims);
+        (fileClaims ++ harnessClaims ++ agentClaims ++ concatClaims);
 
       duplicateTargets =
         lib.filterAttrs (path: origins: builtins.length origins > 1) claimsByPath;
@@ -674,6 +790,75 @@ let
                "  ${path} is declared by more than one option: ${lib.concatStringsSep ", " origins}")
                duplicateTargets
         ));
+
+      # -----------------------------------------------------------------
+      # Agent-namespace guard: workspace.agent assets require at least one
+      # target harness in workspace.harnesses.  Forcing cfg.harnesses here
+      # also makes the enum type check unconditional for such workspaces.
+      # -----------------------------------------------------------------
+      agentHarnessesCheck =
+        let
+          agentEmpty =
+            cfg.agent.rules == {} && cfg.agent.skills == {} && cfg.agent.mcpServers == {};
+        in
+        if agentEmpty || cfg.harnesses != [] then null
+        else
+          throw "alice workspace '${wsName}': workspace.agent declares assets \
+                 but workspace.harnesses is empty.  Add the target harnesses, \
+                 e.g. workspace.harnesses = [ \"bob\" ];, or declare the assets \
+                 under a specific harness namespace such as workspace.bob.skills.";
+
+      # -----------------------------------------------------------------
+      # Agent-namespace fan-out: every workspace.agent.* asset deploys to
+      # each harness in workspace.harnesses (the extracted harness
+      # modules).  lib.unique keeps repeated harness names idempotent.
+      # -----------------------------------------------------------------
+      agentTargets = lib.unique cfg.harnesses;
+
+      # Effective MCP server set for one harness: the harness namespace's
+      # own servers merged with the agent servers fanned out to it.  A
+      # server name declared in both sources would silently shadow one
+      # side in the merged config file, so it is an error naming both.
+      effectiveMcp = hName:
+        let
+          own    = cfg.${hName}.mcpServers;
+          fanned = if lib.elem hName agentTargets then cfg.agent.mcpServers else {};
+          collisions = lib.attrNames (lib.filterAttrs (n: _: own ? ${n}) fanned);
+        in
+        if collisions != [] then
+          throw "alice workspace '${wsName}': MCP server(s) \
+                 ${lib.concatStringsSep ", " (map (n: "\"${n}\"") collisions)} declared \
+                 under both workspace.agent.mcpServers and \
+                 workspace.${hName}.mcpServers. Use distinct names so both can be \
+                 registered with ${harnesses.${hName}.title}."
+        else own // fanned;
+
+      # Merge-aware origin for the single per-harness mcpTarget claim.
+      mcpOrigin = hName:
+        let
+          own    = cfg.${hName}.mcpServers != {};
+          fanned = lib.elem hName agentTargets && cfg.agent.mcpServers != {};
+        in
+        if own && fanned then "workspace.${hName}.mcpServers + workspace.agent.mcpServers (merged)"
+        else if own then "workspace.${hName}.mcpServers"
+        else "workspace.agent.mcpServers (→ ${hName})";
+
+      # Concat-mode harnesses concatenate rule fragments into one file;
+      # agent fan-out does not extend to that mode yet.  Unreachable today
+      # (every extracted harness module is directory-mode) but explicit so
+      # a future concat-mode harness module fails clearly instead of
+      # deploying agent rules to the wrong shape.
+      agentConcatCheck =
+        let
+          concatTargets =
+            lib.filter (hName: harnesses.${hName}.rulesMode == "concat") agentTargets;
+        in
+        if concatTargets != [] && cfg.agent.rules != {} then
+          throw "alice workspace '${wsName}': workspace.agent.rules cannot target \
+                 ${lib.concatStringsSep ", " (map (n: "'${n}'") concatTargets)}: their \
+                 rule fragments are concatenated, and agent fan-out for concatenated \
+                 rules is not supported yet."
+        else null;
 
       # -----------------------------------------------------------------
       # Concat fragment rendering.
@@ -717,28 +902,41 @@ let
       ) concatTargets);
 
       # -----------------------------------------------------------------
-      # Directory-mode rules, skills, and MCP config files.
+      # Directory-mode rules, skills, and MCP config files.  Namespace
+      # entries come from every harness; agent entries fan out to each
+      # selected harness's targets.
       # -----------------------------------------------------------------
       directoryEntries = lib.concatMap (hName:
         let h = harnesses.${hName}; in
         lib.optionals (h.rulesMode == "directory")
           (lib.mapAttrsToList (k: v: lib.nameValuePair "${h.rulesTarget}${k}" v)
             cfg.${hName}.rules)
-      ) harnessNames;
+      ) harnessNames
+      ++ lib.concatMap (hName:
+        let h = harnesses.${hName}; in
+        lib.optionals (h.rulesMode == "directory")
+          (lib.mapAttrsToList (k: v: lib.nameValuePair "${h.rulesTarget}${k}" v)
+            cfg.agent.rules)
+      ) agentTargets;
 
       skillEntries = lib.concatMap (hName:
         let h = harnesses.${hName}; in
         lib.mapAttrsToList (k: v: lib.nameValuePair "${h.skillsTarget}${k}" v)
           cfg.${hName}.skills
-      ) harnessNames;
+      ) harnessNames
+      ++ lib.concatMap (hName:
+        let h = harnesses.${hName}; in
+        lib.mapAttrsToList (k: v: lib.nameValuePair "${h.skillsTarget}${k}" v)
+          cfg.agent.skills
+      ) agentTargets;
 
       mcpEntries = lib.concatMap (hName:
         let h = harnesses.${hName}; in
-        lib.optionals (cfg.${hName}.mcpServers != {})
+        lib.optionals (effectiveMcp hName != {})
           [{
             name  = h.mcpTarget;
             value = {
-              text       = renderMcpConfig hName cfg.${hName}.mcpServers;
+              text       = renderMcpConfig hName (effectiveMcp hName);
               source     = null;
               dontIgnore = false;
             };
@@ -753,19 +951,32 @@ let
         // builtins.listToAttrs mcpEntries;
 
       # -----------------------------------------------------------------
-      # Per-server MCP validation for the non-bob harnesses.
+      # Per-server MCP validation for the non-bob harnesses.  Namespace
+      # servers validate against their own option path; agent servers
+      # against the agent path annotated with their fan-out target.  Both
+      # validate against the target harness's renderer constraints.
       # -----------------------------------------------------------------
       mcpServerValidations = lib.concatLists (lib.mapAttrsToList (hName: _:
-        let servers = cfg.${hName}.mcpServers; in
-        if servers == {} then []
-        else lib.attrValues
-          (lib.mapAttrs (sName: srv: validateMcpServer wsName hName sName srv) servers)
+        let
+          own    = cfg.${hName}.mcpServers;
+          fanned = if lib.elem hName agentTargets then cfg.agent.mcpServers else {};
+        in
+        lib.attrValues
+          (lib.mapAttrs (sName: srv:
+             validateMcpServer wsName "workspace.${hName}.mcpServers.\"${sName}\"" hName srv)
+            own)
+        ++ lib.attrValues
+          (lib.mapAttrs (sName: srv:
+             validateMcpServer wsName "workspace.agent.mcpServers.\"${sName}\" (→ ${hName})" hName srv)
+            fanned)
       ) harnesses);
     in
     {
       files = allFiles;
       validation = {
         inherit duplicateCheck;
+        agentHarnesses = agentHarnessesCheck;
+        agentConcat = agentConcatCheck;
         mcpServers = mcpServerValidations;
       };
     };
@@ -804,6 +1015,10 @@ let
           ++ checkSourceEntry "workspace.${hName}.skills" cfg.${hName}.skills
         ) harnessNames;
 
+        _checkAgentSources =
+          checkSourceEntry "workspace.agent.rules"  cfg.agent.rules
+          ++ checkSourceEntry "workspace.agent.skills" cfg.agent.skills;
+
         checkMcpCommands = optionPath: servers:
           lib.mapAttrsToList (serverName: srv:
             if srv.command == null then null
@@ -825,10 +1040,13 @@ let
         _checkMcpCommands = lib.concatMap (hName:
           checkMcpCommands "workspace.${hName}.mcpServers" cfg.${hName}.mcpServers
         ) harnessNames;
+
+        _checkAgentMcpCommands =
+          checkMcpCommands "workspace.agent.mcpServers" cfg.agent.mcpServers;
       in
       {
         inherit _checkPackages _checkFileSources _checkHarnessSources
-                _checkMcpCommands;
+                _checkAgentSources _checkMcpCommands _checkAgentMcpCommands;
       };
 
   # ---------------------------------------------------------------------------
@@ -918,6 +1136,7 @@ let
 
       cleanDefault  = if cfg.cleanup.enable then "1" else "0";
       recordDefault = if cfg.cleanup.record then "1" else "0";
+      harnessesText = lib.concatStringsSep " " (lib.unique cfg.harnesses);
 
       nonNativeChecks = mkNonNativeChecks name cfg;
 
@@ -960,6 +1179,7 @@ let
 
         CLEAN_DEFAULT=${cleanDefault}
         RECORD_DEFAULT=${recordDefault}
+        HARNESSES=${lib.escapeShellArg harnessesText}
         WS_NAME=${lib.escapeShellArg name}
         LOCK_REL=".alice/workspace.lock"
 
@@ -1291,6 +1511,13 @@ let
 
         echo "Setting up workspace '${name}' in $TARGET_DIR ..."
 
+        # Dry-run reports the effective agent-namespace harness list — the
+        # module's workspace.harnesses value or the CLI --harness override —
+        # alongside the planned writes.
+        if [ "$DRY_RUN" = "1" ]; then
+          echo "Agent-namespace harnesses: ''${HARNESSES:-(none)}"
+        fi
+
         # Before any asset is written: anchor the store dependencies this
         # run deploys against garbage collection.
         register_gc_root
@@ -1588,13 +1815,26 @@ let
         mcpServers = lib.mapAttrs (_: mcpRenderers.${h.renderer}) cfg.${hName}.mcpServers;
       }) harnesses;
 
+      # Agent-namespace section.  Entries serialize exactly like harness
+      # entries; mcpServers render once per target harness (keyed by
+      # harness name) since each target consumes its native format.
+      agentSection = {
+        rules  = lib.mapAttrs (_: serializeEntry) cfg.agent.rules;
+        skills = lib.mapAttrs (_: serializeEntry) cfg.agent.skills;
+        mcpServers = lib.genAttrs (lib.unique cfg.harnesses) (hName:
+          lib.mapAttrs (_: mcpRenderers.${harnesses.${hName}.renderer})
+            cfg.agent.mcpServers);
+      };
+
       assembled = assembleFiles name cfg;
 
       configNix = printPkgs.writeText "workspace-${name}-config.nix"
         (lib.generators.toPretty {} ({
           inherit name;
-          file     = lib.mapAttrs (_: serializeEntry) cfg.file;
-          packages = map (p: builtins.toString (lib.getBin p)) cfg.packages;
+          file      = lib.mapAttrs (_: serializeEntry) cfg.file;
+          packages  = map (p: builtins.toString (lib.getBin p)) cfg.packages;
+          agent     = agentSection;
+          harnesses = lib.unique cfg.harnesses;
         } // harnessSections));
     in
     # Force the same validation as provisioning so an invalid workspace
@@ -1658,6 +1898,9 @@ let
           ]
           ++ lib.optional (nativeOverride != null) {
             config.workspace.native = lib.mkForce nativeOverride;
+          }
+          ++ lib.optional (harnessesOverride != null) {
+            config.workspace.harnesses = lib.mkForce harnessesOverride;
           };
       };
 

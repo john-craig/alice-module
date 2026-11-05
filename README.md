@@ -172,6 +172,7 @@ link.
 | `--system <sys>` | `-s` | Nix system string. Defaults to `builtins.currentSystem`. |
 | `--native` | | Force `workspace.native = true`, overriding the module declaration. |
 | `--no-native` | | Force `workspace.native = false`, overriding the module declaration. |
+| `--harness <name>` | | Override `workspace.harnesses` — the target harnesses receiving `workspace.agent.*` assets — for this invocation only. Repeatable; repeated names collapse. Currently supported: `bob`. |
 | `--host-binaries <file>` | | Path to the host binaries manifest. Defaults to `.alice/host-binaries` in the target directory. |
 | `--dry-run` | | Show planned writes, links, and removals; change nothing (the lock, ignore file, and repository configuration are left untouched). |
 | `--force` | | Also remove adopted or user-modified orphans that cleanup would otherwise preserve. |
@@ -356,13 +357,17 @@ file declared in its configuration.
 flake.nix                        Flake definition; exposes lib, packages, checks, devShells, and apps
 modules/
   workspaces.nix                 Core mkWorkspace engine
+  harnesses/                     Extracted harness modules (bob.nix: harness table record,
+                                 MCP renderer, alwaysAllow capability, option fragments)
 packages/
   alice/                         The alice CLI (alice init, alice switch)
+  bob/                           The @ibm/bob harness CLI (Bob Shell), used by flake checks
   hello/                         Sample package (hello-world shell script)
 pkgs/
   clinotes.nix                   Hermetic clinotes build (MCP memory server + CLI)
 checks/
   mcp_smoke.py                   Stdio JSON-RPC smoke probe used by flake checks
+  fixtures/skill-repo/           Local "repo" fixture (skills/my-skill) used by flake checks
 examples/
   sample-workspace/default.nix   Full example workspace (all fields demonstrated)
   sample-workspace/skills/       Example skill directory (SKILL.md layout)
@@ -450,6 +455,19 @@ server (project memory for coding agents) from `pkgs/clinotes.nix`, shared
 with this repository's own workspace.  Provides the `clinotes` CLI and the
 `clinotes-mcp` stdio server.
 
+### `packages.<system>.bob`
+
+The [`@ibm/bob`](https://www.npmjs.com/package/@ibm/bob) harness CLI (Bob
+Shell) — the agent the `workspace.bob.*` / `workspace.agent.*` options
+provision for.  Packaged from the npm tarball (prebuilt ESM JavaScript, no
+build step, `nodejs_22` wrapper).  Used by the `bob-registration` flake check
+to verify alice-deployed `.bob/` assets with the real Bob CLI; also runnable
+directly (`nix run .#bob -- --version`).  Bob is IBM-licensed: the package is
+marked unfree (the flake's nixpkgs imports set `allowUnfree = true`), and the
+license agreement is presented at runtime (`bob --show-license`,
+`--accept-license`).  Note Bob requires a writable `HOME` — it creates
+`~/.bob/settings` on startup.
+
 ### `devShells.<system>.default`
 
 A minimal dev shell with this repository's own tooling: the `alice` CLI
@@ -519,6 +537,25 @@ assert the resulting tree and lock:
 - **`alice-clean-cli`** — `alice clean` resolves the workspace and invokes
   the provisioning script with `--clean-only` plus the forwarded
   `--dry-run`/`--force` flags (against a mocked `nix`).
+
+The agent namespace and the Bob integration add their own checks:
+
+- **`bare-path-entries`** — bare path values (under `workspace.file` and a
+  harness skills namespace) deploy byte-identically to the explicit
+  `source` forms, using a fixture "repo" reached through `utils.repo`.
+- **`agent-print-sections`** — the print derivation serialises an `agent`
+  section (rules, skills, and per-target-harness rendered `mcpServers`)
+  alongside the `harnesses` list.
+- **`cleanup-removes-orphans`** (extended) — agent-namespace assets deploy
+  through the same lock/ignore/cleanup machinery and are removed and
+  de-ignored with it when no longer declared.
+- **`bob-registration`** — provisions skills, rules, and stdio MCP servers
+  through both the `workspace.bob.*` and the `workspace.agent.*` syntaxes,
+  then verifies the deployment with the real Bob CLI (`packages.bob`):
+  `bob mcp list` reports every provisioned server with its command, args,
+  enabled state, transport, and scope, and Bob's own `mcp add` writes a
+  `.bob/mcp.json` structurally identical to alice's. The pinned inspection
+  surface is documented in [`docs/TESTING.md`](docs/TESTING.md).
 
 ---
 
@@ -746,10 +783,13 @@ its `mcpServers` option is non-empty.
 
 Skills follow the Agent Skills convention: each skill is a directory
 containing `SKILL.md`. Use a directory `source` with the skill name as the
-attribute key:
+attribute key — either the explicit form or the bare-path shorthand, which
+coerce identically:
 
 ```nix
 workspace.claude.skills."my-skill".source = utils.root "skills/my-skill";
+# bare path — a path value coerces to { source = …; }
+workspace.claude.skills."my-skill" = utils.root "skills/my-skill";
 # → .claude/skills/my-skill/SKILL.md
 ```
 
@@ -798,6 +838,44 @@ Notes:
   `source`-based rule/skill entries and Nix-store-path or undeclared
   host-binary MCP commands are rejected at evaluation time, exactly as for
   `workspace.bob.*`.
+
+### The agent namespace — `workspace.agent.*` and `workspace.harnesses`
+
+`workspace.agent.rules`, `workspace.agent.skills`, and
+`workspace.agent.mcpServers` are harness-neutral versions of the per-harness
+options: identical entry shapes, but declared once and fanned out to **every
+harness listed in `workspace.harnesses`**. The two forms below produce the
+exact same deployed tree:
+
+```nix
+# Harness-specific namespace — deploys to .bob/skills/my-generic-skill/SKILL.md
+workspace.bob.skills."my-generic-skill" = utils.repo my-repo "skills/my-skill";
+
+# Harness-neutral namespace, fanned out to every listed harness
+workspace.harnesses = [ "bob" ];
+workspace.agent.skills."my-generic-skill" = utils.repo my-repo "skills/my-skill";
+```
+
+`workspace.harnesses` is a list of harness names — currently `bob`, the set
+defined by the extracted harness modules in `modules/harnesses/`. Unknown
+names fail evaluation with the supported values listed; repeated names
+collapse. The fan-out:
+
+- **rules** deploy under each target harness's rules location (directory-mode
+  harnesses only — Bob today; concatenating harnesses are not yet supported
+  and fail evaluation with an explicit error);
+- **skills** deploy under each target's skills directory;
+- **mcpServers** merge with each target harness's own `mcpServers` into that
+  harness's single native config file. A server name declared under both
+  `workspace.agent.mcpServers` and the harness's own namespace fails
+  evaluation with an error naming both option paths.
+
+Guard rails: declaring any `workspace.agent.*` asset while
+`workspace.harnesses` is empty fails evaluation naming both options. Use
+`alice switch --harness <name>` (repeatable) to override the harness list for
+one invocation without editing the module — the effective list is reported in
+`--dry-run` output. Agent entries obey `workspace.native = false` and the
+duplicate-target detection exactly like harness-namespace entries.
 
 ### `workspace.packages`
 
@@ -877,7 +955,10 @@ impossible because nothing records what alice deployed.
 | `source` | `path` or `null` | `null` | Nix path (file or directory) to copy into the target. |
 | `dontIgnore` | `bool` | `false` | When `true`, this file is **not** listed in alice's ignore file (`.alice/.gitignore`). By default every file written by the module is ignored there. |
 
-A plain string is automatically coerced to `{ text = "…"; }`.
+A plain string is automatically coerced to `{ text = "…"; }`, and a bare path
+value to `{ source = <path>; }` — so `workspace.file."data.txt" = ./data.txt;`
+and `workspace.bob.skills."my-skill" = utils.repo my-repo "skills/my-skill";`
+are exactly equivalent to the explicit `source` forms.
 
 ---
 
@@ -898,12 +979,16 @@ Resolves a path inside an externally fetched repository.
 
 ```nix
 let
-  external = builtins.fetchGit {
+  my-repo = builtins.fetchGit {
     url = "git@github.com:my-org/my-repo.git";
     rev = "abc123";
   };
 in {
-  workspace.bob.skills."external".source = utils.repo external "skills";
+  # bare-path form (a path coerces to { source = …; }) — repo first, then the
+  # path inside it:
+  workspace.bob.skills."my-generic-skill" = utils.repo my-repo "skills/my-skill";
+  # …equivalent explicit form:
+  workspace.bob.skills."my-generic-skill".source = utils.repo my-repo "skills/my-skill";
 }
 ```
 
@@ -1029,6 +1114,19 @@ alice switch --no-native --host-binaries /shared/host-binaries
 ```
 
 When neither flag is passed, the value declared in the workspace module is used.
+
+`workspace.harnesses` has an equivalent override: `--harness <name>`
+(repeatable; repeated names collapse) replaces the module's harness list for
+one invocation, which also serves workspaces that declare `workspace.agent.*`
+assets without naming targets:
+
+```bash
+# Fan agent assets out to Bob for this run only
+alice switch --harness bob
+
+# Preview the effective harness list
+alice switch --harness bob --dry-run   # → "Agent-namespace harnesses: bob"
+```
 If `workspace.native` is absent, it defaults to `true`.
 
 ### Example: text-only non-native workspace

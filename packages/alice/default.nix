@@ -36,9 +36,12 @@
 #
 # How it works
 # ------------
-# A helper Nix expression file (`alice-build-workspace.nix`) is embedded into
-# the derivation at build time via pkgs.writeText.  Its store path and the
-# store path of `modules/workspaces.nix` are baked into the shell script.
+# The engine directory (modules/, containing workspaces.nix and its
+# harnesses/ imports) is embedded into the derivation at build time via
+# pkgs.writeText — the Nix string interpolation below copies the whole tree
+# into the store, so the engine's relative imports keep working.  The store
+# path of the embedded build-helper expression and engine tree are baked
+# into the shell script.
 #
 # At runtime `alice switch`:
 #   1. Resolves the workspace name (auto-detected or explicit).
@@ -48,7 +51,7 @@
 #      expression string.
 #   3. Runs the produced `workspace-<name>` script against the target directory.
 
-{ pkgs, workspacesModule }:
+{ pkgs, workspacesDir }:
 
 let
   lib = pkgs.lib;
@@ -61,21 +64,31 @@ let
   #       --arg    workspaceFile /abs/path/workspace.nix
   #       --argstr wsName        my-workspace
   #       --argstr system        x86_64-linux
+  #       --argstr wsHarnessesJSON '["bob"]'    (optional; "" = module value)
   #       -f alice-build-workspace.nix
   #
-  # The workspacesModule store path is baked in at build time via Nix string
-  # interpolation here (inside a pkgs.writeText, which is a regular Nix string,
-  # so ${workspacesModule} is valid Nix interpolation).
+  # The engine tree is baked in at build time via Nix string interpolation
+  # here (inside a pkgs.writeText, which is a regular Nix string, so
+  # ${workspacesDir} is valid Nix interpolation).  workspacesDir is the whole
+  # modules/ directory — not just workspaces.nix — so the engine's relative
+  # imports (modules/harnesses/*.nix) resolve inside the store copy.
+  #
+  # wsHarnessesJSON is a context-free JSON array of harness names passed via
+  # --argstr, so builtins.fromJSON on it is safe (unlike strings carrying
+  # derivation-output context).
   # ---------------------------------------------------------------------------
   buildWorkspaceExpr = pkgs.writeText "alice-build-workspace.nix" ''
-    { workspaceFile, wsName, system, wsNative }:
+    { workspaceFile, wsName, system, wsNative, wsHarnessesJSON ? "" }:
     let
       pkgs   = import <nixpkgs> { inherit system; };
       native = wsNative == "1";
-      engine = import "${workspacesModule}" {
+      harnessesOverride =
+        if wsHarnessesJSON == "" then null else builtins.fromJSON wsHarnessesJSON;
+      engine = import "${workspacesDir}/workspaces.nix" {
         inherit pkgs;
         flakeRoot      = builtins.dirOf workspaceFile;
         nativeOverride = native;
+        inherit harnessesOverride;
       };
     in
     engine.mkWorkspace wsName workspaceFile
@@ -132,6 +145,10 @@ pkgs.writeShellApplication {
       -s, --system       <sys>    Nix system string (defaults to the running system).
           --native                Force workspace.native = true (overrides the module).
           --no-native             Force workspace.native = false (overrides the module).
+          --harness <name>        Override workspace.harnesses — the target
+                                  harnesses receiving workspace.agent.* assets —
+                                  for this invocation only.  Repeatable;
+                                  repeated names collapse.  Supported: bob.
           --host-binaries <file>  Path to the host binaries manifest used when
                                   native = false (default: .alice/host-binaries inside
                                   the target directory).  The manifest is a plain text
@@ -164,6 +181,7 @@ pkgs.writeShellApplication {
       alice switch --no-native
       alice switch --no-native --host-binaries /etc/alice/host-binaries
       alice switch --native
+      alice switch --harness bob --dry-run
       alice switch --dry-run
       alice clean
       alice clean --dry-run --target ~/projects/my-project
@@ -617,6 +635,7 @@ pkgs.writeShellApplication {
       local ws_name=""
       local nix_system=""
       local ws_native=""           # "" = defer to module; "1" = native; "0" = non-native
+      local -a ws_harnesses=()     # --harness accumulates here; empty = defer to module
       local host_binaries_file=""  # "" = use default (.alice/host-binaries in target dir)
       local dry_run=0
       local force=0
@@ -632,6 +651,7 @@ pkgs.writeShellApplication {
           -s|--system)         nix_system="$2";        shift 2 ;;
           --native)            ws_native="1";          shift   ;;
           --no-native)         ws_native="0";          shift   ;;
+          --harness)           ws_harnesses+=("$2");   shift 2 ;;
           --host-binaries)     host_binaries_file="$2"; shift 2 ;;
           --dry-run)           dry_run=1;              shift   ;;
           --force)             force=1;                shift   ;;
@@ -817,6 +837,44 @@ pkgs.writeShellApplication {
         fi
       fi
 
+      # ---------------------------------------------------------------------------
+      # --harness <name> (repeatable): override workspace.harnesses for this
+      # invocation.  Validated before invoking nix so an unsupported name
+      # fails fast with a clear message.  Keep this list in sync with
+      # modules/harnesses/ — the engine's workspace.harnesses enum is the
+      # authoritative set and re-checks every name at evaluation time.
+      # ---------------------------------------------------------------------------
+      local -a supported_harnesses=(bob)
+      local -a harness_list=()
+      local -A harness_seen=()
+      local harness
+      for harness in "''${ws_harnesses[@]}"; do
+        if ! printf '%s\n' "''${supported_harnesses[@]}" | grep -qxF "$harness"; then
+          echo "alice switch: unsupported harness: $harness" >&2
+          echo "              supported: ''${supported_harnesses[*]}" >&2
+          exit 1
+        fi
+        if [ -z "''${harness_seen[$harness]+x}" ]; then
+          harness_seen["$harness"]=1
+          harness_list+=("$harness")
+        fi
+      done
+
+      # JSON array of the effective harness list; the empty string defers
+      # to the module's workspace.harnesses value.  Harness names come from
+      # the validated set above, so quoting needs no escaping.
+      local ws_harnesses_json=""
+      if [ "''${#harness_list[@]}" -gt 0 ]; then
+        ws_harnesses_json="["
+        local first=1
+        for harness in "''${harness_list[@]}"; do
+          if [ "$first" = 1 ]; then first=0; else ws_harnesses_json+=","; fi
+          ws_harnesses_json+="\"$harness\""
+        done
+        ws_harnesses_json+="]"
+        echo "alice: harnesses overridden to: ''${harness_list[*]}"
+      fi
+
       echo "alice: building workspace '$ws_name' for $nix_system ..."
 
       # Build the workspace provisioning derivation.
@@ -828,6 +886,7 @@ pkgs.writeShellApplication {
         --argstr wsName        "$ws_name" \
         --argstr system        "$nix_system" \
         --argstr wsNative      "$ws_native_resolved" \
+        --argstr wsHarnessesJSON "$ws_harnesses_json" \
         -f "$BUILD_WORKSPACE_NIX")"
 
       local -a prov_args=()
