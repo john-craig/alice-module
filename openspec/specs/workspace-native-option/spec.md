@@ -29,7 +29,7 @@ When `workspace.native = false`, the engine SHALL reject any non-empty `workspac
 - **THEN** evaluation SHALL succeed without error
 
 ### Requirement: non-native mode blocks source file entries
-When `workspace.native = false`, the engine SHALL reject any `workspace.file` entry, and any `workspace.<harness>.rules` or `workspace.<harness>.skills` entry for every harness namespace (`bob`, `claude`, `opencode`, `codex`, `piagent`, `hermes`), whose `source` attribute is non-null, at Nix evaluation time.
+When `workspace.native = false`, the engine SHALL reject any `workspace.file` entry, any `workspace.<harness>.rules` or `workspace.<harness>.skills` entry for every harness namespace (`bob`, `claude`, `opencode`, `codex`, `piagent`, `hermes`), and any `workspace.agent.rules` or `workspace.agent.skills` entry, whose `source` attribute is non-null, at Nix evaluation time.
 
 #### Scenario: file entry with source set and native = false
 - **WHEN** `workspace.native = false` and any file/rules/skills entry has `source` set to a non-null path
@@ -43,8 +43,12 @@ When `workspace.native = false`, the engine SHALL reject any `workspace.file` en
 - **WHEN** `workspace.native = false` and a `workspace.claude.skills."my-skill"` entry has `source` set to a non-null path
 - **THEN** Nix evaluation SHALL fail with an assertion error identifying `workspace.claude.skills."my-skill"` as incompatible with non-native mode
 
+#### Scenario: agent skill entry with source set and native = false
+- **WHEN** `workspace.native = false` and a `workspace.agent.skills."my-skill"` entry has `source` set to a non-null path (including a bare-path entry)
+- **THEN** Nix evaluation SHALL fail with an assertion error identifying `workspace.agent.skills."my-skill"` as incompatible with non-native mode
+
 ### Requirement: non-native mode blocks Nix-store MCP commands
-When `workspace.native = false`, the engine SHALL reject, at Nix evaluation time, any MCP server declared under any harness namespace's `mcpServers` option (`workspace.bob.mcpServers`, `workspace.claude.mcpServers`, `workspace.opencode.mcpServers`, `workspace.codex.mcpServers`, `workspace.piagent.mcpServers`, `workspace.hermes.mcpServers`) whose `command` string begins with `/nix/store/`.
+When `workspace.native = false`, the engine SHALL reject, at Nix evaluation time, any MCP server declared under any harness namespace's `mcpServers` option (`workspace.bob.mcpServers`, `workspace.claude.mcpServers`, `workspace.opencode.mcpServers`, `workspace.codex.mcpServers`, `workspace.piagent.mcpServers`, `workspace.hermes.mcpServers`) or under `workspace.agent.mcpServers`, whose `command` string begins with `/nix/store/`.
 
 #### Scenario: stdio MCP server with store-path command and native = false
 - **WHEN** `workspace.native = false` and an MCP server has `command` starting with `/nix/store/`
@@ -60,6 +64,10 @@ When `workspace.native = false`, the engine SHALL reject, at Nix evaluation time
 
 #### Scenario: harness MCP server with store-path command and native = false
 - **WHEN** `workspace.native = false` and a server under `workspace.codex.mcpServers` has `command` starting with `/nix/store/`
+- **THEN** Nix evaluation SHALL fail with an assertion error identifying the offending server name and option path
+
+#### Scenario: agent MCP server with store-path command and native = false
+- **WHEN** `workspace.native = false` and a server under `workspace.agent.mcpServers` has `command` starting with `/nix/store/`
 - **THEN** Nix evaluation SHALL fail with an assertion error identifying the offending server name and option path
 
 ### Requirement: workspace.assertHostBinaries option

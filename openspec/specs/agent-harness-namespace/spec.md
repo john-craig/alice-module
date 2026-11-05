@@ -1,0 +1,206 @@
+# Agent Harness Namespace Specification
+
+## Purpose
+Let workspace authors declare agent assets once, harness-neutrally, and fan
+them out to the harnesses they actually use: a `workspace.agent.*` namespace
+deployed to every harness listed in `workspace.harnesses`, a bare-path file
+entry form that makes `utils.repo` results directly assignable, a
+`modules/harnesses/` home for extracted harness definitions starting with
+Bob, an `alice switch --harness` override, and a real-Bob-CLI registration
+check that validates alice's rendering against `@ibm/bob` packaged from npm.
+
+## Requirements
+
+### Requirement: bare-path file entries
+
+Every option that accepts a file entry — `workspace.file`, each harness
+namespace's `rules` and `skills`, and `workspace.agent.rules` and
+`workspace.agent.skills` — SHALL accept a bare Nix path value, treated
+exactly as an entry whose `source` is that path.
+
+#### Scenario: bare directory path deploys a skill tree
+
+- **WHEN** a workspace sets `workspace.bob.skills."my-generic-skill" = utils.repo my-repo "skills/my-skill";` where `my-repo` is an externally fetched repository source whose `skills/my-skill` directory contains `SKILL.md` and nested files
+- **THEN** provisioning SHALL deploy the entire `skills/my-skill` tree under `.bob/skills/my-generic-skill/` with byte-identical contents, including nested files
+
+#### Scenario: bare file path deploys a single file
+
+- **WHEN** a workspace sets a file entry to a bare path that is a regular file
+- **THEN** provisioning SHALL copy that file verbatim to the entry's target, identical to the same entry written with an explicit `source` attribute
+
+#### Scenario: bare path under workspace.file
+
+- **WHEN** a workspace sets `workspace.file."config.yaml" = ./config.yaml;`
+- **THEN** the deployed `.local/config.yaml` (at the entry's target) SHALL be byte-identical to declaring the entry with an explicit `source` attribute
+
+### Requirement: workspace.agent namespace
+
+The workspace module SHALL expose `workspace.agent.rules`,
+`workspace.agent.skills`, and `workspace.agent.mcpServers` accepting the same
+entry shapes as the per-harness namespaces. Each declared asset SHALL be
+deployed to every harness listed in `workspace.harnesses`, in that harness's
+native format and location, exactly as if it had been declared under that
+harness's own namespace.
+
+#### Scenario: agent skills fan out to the selected harness
+
+- **WHEN** a workspace sets `workspace.agent.skills."my-generic-skill" = utils.repo my-repo "skills/my-skill";` and `workspace.harnesses = [ "bob" ];`
+- **THEN** provisioning SHALL produce the same `.bob/skills/my-generic-skill/` tree as the equivalent `workspace.bob.skills` declaration
+
+#### Scenario: agent rules fan out to the target's rules location
+
+- **WHEN** a workspace sets `workspace.agent.rules."my-rule.md" = "Be helpful.\n";` and `workspace.harnesses = [ "bob" ];`
+- **THEN** the rule SHALL be deployed at `.bob/rules/my-rule.md`
+
+#### Scenario: agent MCP servers render in the target's native format
+
+- **WHEN** a workspace declares a stdio server under `workspace.agent.mcpServers` with `workspace.harnesses = [ "bob" ];`
+- **THEN** the server SHALL be rendered into `.bob/mcp.json` in Bob's native format, identical to the equivalent `workspace.bob.mcpServers` declaration
+
+#### Scenario: agent assets without target harnesses fail evaluation
+
+- **WHEN** any `workspace.agent.rules`, `workspace.agent.skills`, or `workspace.agent.mcpServers` option is non-empty and `workspace.harnesses` is empty
+- **THEN** Nix evaluation SHALL fail with an error naming both `workspace.agent` and `workspace.harnesses`
+
+#### Scenario: empty agent namespace is accepted regardless of harnesses
+
+- **WHEN** a workspace sets no `workspace.agent.*` options
+- **THEN** evaluation SHALL succeed for any valid `workspace.harnesses` value, including the default empty list
+
+### Requirement: workspace.harnesses option
+
+The workspace module SHALL expose a `workspace.harnesses` option holding a
+list of harness names, defaulting to `[]`. Each name SHALL identify a
+supported harness; until further harnesses are supported, `bob` SHALL be the
+only accepted value and any other name SHALL fail Nix evaluation with an
+error listing the supported values.
+
+#### Scenario: bob is accepted
+
+- **WHEN** a workspace sets `workspace.harnesses = [ "bob" ];`
+- **THEN** evaluation SHALL succeed and agent assets SHALL target Bob
+
+#### Scenario: unsupported harness name fails evaluation
+
+- **WHEN** a workspace sets `workspace.harnesses = [ "claude" ];`
+- **THEN** Nix evaluation SHALL fail with an error listing `bob` as the supported value
+
+### Requirement: fan-out conflict handling
+
+Agent-namespace assets SHALL be subject to the same duplicate-target and
+per-harness validation rules as per-harness assets. Agent and per-harness
+MCP servers targeting the same harness SHALL merge into a single
+configuration file; colliding server names SHALL fail evaluation.
+
+#### Scenario: agent and namespace MCP servers merge into one configuration
+
+- **WHEN** a workspace declares distinct servers under `workspace.agent.mcpServers` and `workspace.bob.mcpServers` with `workspace.harnesses = [ "bob" ];`
+- **THEN** `.bob/mcp.json` SHALL contain both servers in a single JSON object
+
+#### Scenario: colliding MCP server names fail evaluation
+
+- **WHEN** the same server name is declared under both `workspace.agent.mcpServers` and `workspace.bob.mcpServers`
+- **THEN** Nix evaluation SHALL fail with an error identifying the colliding name and both option paths
+
+#### Scenario: colliding file targets fail evaluation
+
+- **WHEN** an agent entry and a per-harness entry claim the same target path (for example `workspace.agent.skills."my-skill"` and `workspace.bob.skills."my-skill"`)
+- **THEN** Nix evaluation SHALL fail with the duplicate-target error listing both originating options
+
+#### Scenario: bob-only MCP options are permitted under the agent namespace
+
+- **WHEN** a workspace sets `alwaysAllow` on a server under `workspace.agent.mcpServers` with `workspace.harnesses = [ "bob" ];`
+- **THEN** evaluation SHALL succeed and the setting SHALL be rendered into `.bob/mcp.json`
+
+### Requirement: agent assets participate in the workspace lifecycle
+
+Assets deployed through the agent namespace SHALL be tracked like any other
+alice-created asset: recorded in the lock, covered by the ignore file,
+removed by subsequent provisioning runs when no longer declared, and covered
+by garbage-collector root registration.
+
+#### Scenario: agent skill removed when no longer declared
+
+- **WHEN** a target provisioned with an agent skill is provisioned again with that skill removed from `workspace.agent.skills`
+- **THEN** the skill's files SHALL be removed from the target directory
+
+### Requirement: harness module structure
+
+Bob's harness definition SHALL live in `modules/harnesses/bob.nix`, and the
+engine SHALL compose its harness table from such harness modules alongside
+the remaining inline definitions. The extraction SHALL NOT change any
+observable provisioning behavior for existing workspaces.
+
+#### Scenario: existing bob workspaces provision identically
+
+- **WHEN** a workspace declaring only `workspace.bob.*` options is provisioned before and after Bob's extraction into `modules/harnesses/bob.nix`
+- **THEN** the deployed files SHALL be byte-identical
+
+#### Scenario: other harness namespaces are unchanged
+
+- **WHEN** a workspace declares options under the `claude`, `opencode`, `codex`, `piagent`, or `hermes` namespaces
+- **THEN** their provisioning SHALL be identical to before the extraction
+
+### Requirement: alice switch --harness flag
+
+`alice switch` SHALL accept a repeatable `--harness <name>` flag. The
+provided names SHALL form the effective `workspace.harnesses` value for that
+invocation, overriding the module declaration; repeated occurrences SHALL
+not duplicate a harness in the effective list. Unsupported names SHALL fail
+before provisioning begins. `--dry-run` SHALL report the effective harness
+list.
+
+#### Scenario: --harness overrides the module value
+
+- **WHEN** `alice switch --harness bob` is invoked on a workspace whose module declares agent assets but no `workspace.harnesses`
+- **THEN** the agent assets SHALL be provisioned to Bob as if the module declared `workspace.harnesses = [ "bob" ];`
+
+#### Scenario: repeated flags do not duplicate targets
+
+- **WHEN** `alice switch --harness bob --harness bob` is invoked
+- **THEN** the effective harness list SHALL contain `bob` exactly once and provisioning SHALL succeed without duplicate-target errors
+
+#### Scenario: unsupported name fails before provisioning
+
+- **WHEN** `alice switch --harness claude` is invoked
+- **THEN** alice SHALL print an error listing the supported values and exit with a non-zero status before any target file is written
+
+#### Scenario: dry-run reports the effective harness list
+
+- **WHEN** `alice switch --harness bob --dry-run` is invoked on a workspace declaring agent assets
+- **THEN** the dry-run output SHALL report `bob` as the effective harness list
+
+#### Scenario: no flag defers to the module declaration
+
+- **WHEN** `alice switch` is invoked without any `--harness` flag
+- **THEN** the `workspace.harnesses` value declared in the module SHALL be used
+
+### Requirement: Bob CLI package
+
+The flake SHALL expose `packages.<system>.bob` building the IBM Bob Shell
+CLI (`@ibm/bob`) from its npm distribution tarball, runnable offline with
+Node.js ≥ 22.
+
+#### Scenario: bob package builds and reports its version
+
+- **WHEN** `nix build .#bob` succeeds and the resulting `bin/bob --version` is executed
+- **THEN** the command SHALL succeed and print the packaged Bob Shell version
+
+### Requirement: Bob registration check
+
+A flake check SHALL provision a workspace with Bob skills — including at
+least one directory-sourced skill assigned via a bare path — rules, and MCP
+servers, then run the packaged Bob CLI's non-authenticating inspection
+commands in the provisioned target and assert that every provisioned skill,
+rule, and MCP server is reported as registered. The check SHALL NOT require
+Bob authentication credentials or network access.
+
+#### Scenario: provisioned assets are registered with bob
+
+- **WHEN** the check runs the packaged `bob` CLI's inspection commands in the provisioned target
+- **THEN** every provisioned skill, rule, and MCP server SHALL appear in the reported registration state
+
+#### Scenario: check runs without authentication or network
+
+- **WHEN** the check executes in the build sandbox
+- **THEN** it SHALL succeed with no Bob credentials set in the environment and no network access
