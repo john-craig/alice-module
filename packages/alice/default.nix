@@ -149,7 +149,7 @@ pkgs.writeShellApplication {
                                   harnesses receiving workspace.agent.* assets —
                                   for this invocation only.  Repeatable;
                                   repeated names collapse.  Supported: bob,
-                                  opencode.
+                                  claude, opencode.
           --host-binaries <file>  Path to the host binaries manifest used when
                                   native = false (default: .alice/host-binaries inside
                                   the target directory).  The manifest is a plain text
@@ -184,6 +184,7 @@ pkgs.writeShellApplication {
       alice switch --native
       alice switch --harness bob --dry-run
       alice switch --harness opencode
+      alice switch --harness claude
       alice switch --dry-run
       alice clean
       alice clean --dry-run --target ~/projects/my-project
@@ -846,7 +847,7 @@ pkgs.writeShellApplication {
       # modules/harnesses/ — the engine's workspace.harnesses enum is the
       # authoritative set and re-checks every name at evaluation time.
       # ---------------------------------------------------------------------------
-      local -a supported_harnesses=(bob opencode)
+      local -a supported_harnesses=(bob claude opencode)
       local -a harness_list=()
       local -A harness_seen=()
       local harness

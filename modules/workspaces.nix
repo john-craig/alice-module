@@ -232,6 +232,7 @@ let
   # ---------------------------------------------------------------------------
   harnessModules = {
     bob = import ./harnesses/bob.nix { inherit lib; };
+    claude = import ./harnesses/claude.nix { inherit lib; };
     opencode = import ./harnesses/opencode.nix { inherit lib; };
   };
 
@@ -241,14 +242,6 @@ let
   harnesses =
     (lib.mapAttrs (_: m: m.harness) harnessModules)
     // {
-      claude = {
-        title       = "Claude Code";
-        rulesMode   = "directory";
-        rulesTarget = ".claude/rules/";
-        skillsTarget = ".claude/skills/";
-        mcpTarget   = ".mcp.json";
-        renderer    = "claude";
-      };
       codex = {
         title       = "Codex";
         rulesMode   = "concat";
@@ -530,15 +523,6 @@ let
   mcpRenderers =
     (lib.mapAttrs (_: m: m.mcpRenderer) harnessModules)
     // {
-      claude = srv:
-        if srv.url != null then
-          { type = "http"; url = srv.url; }
-          // lib.optionalAttrs (srv.headers != {}) { headers = srv.headers; }
-        else
-          { command = srv.command; }
-          // lib.optionalAttrs (srv.args != []) { args = srv.args; }
-          // lib.optionalAttrs (srv.env  != {}) { env  = srv.env; };
-
       # Codex — stdio only (TOML tables; HTTP entries are rejected at
       # evaluation time by validateMcpServer).
       codex = srv:

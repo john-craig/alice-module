@@ -173,6 +173,14 @@
           bob = pkgs.callPackage ./packages/bob { };
 
           # ------------------------------------------------------------------
+          # claude — the Claude Code harness CLI (Anthropic), 2.1.318
+          # (unfree).  Used by flake checks to verify alice-deployed
+          # .claude/ assets are registered, and usable directly:
+          #   nix run .#claude -- --version
+          # Defined in the x86_64-linux gate below, next to opencode.
+          # ------------------------------------------------------------------
+
+          # ------------------------------------------------------------------
           # opencode — the opencode-ai harness CLI, v1 npm line (1.19.5).
           # Used by flake checks to verify alice-deployed .opencode/ assets
           # are registered, and usable directly:
@@ -212,9 +220,10 @@
           default =
             sampleWsCfg.provision pkgs;
         }
-        # opencode ships as a Bun-compiled x86_64-linux ELF; expose it only
-        # on the system it can run.
+        # opencode and claude ship as Bun-compiled x86_64-linux ELF
+        # binaries; expose them only on the system they can run.
         // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          claude = pkgs.callPackage ./packages/claude { };
           opencode = pkgs.callPackage ./packages/opencode { };
         }
       );
@@ -448,6 +457,43 @@
                   command = "/bin/sh";
                   args    = [ "-c" "exit 1" ];
                   env     = { OC_AGENT = "yes"; };
+                };
+              }; }
+          '';
+
+          # Fixture workspace for the claude-registration check.  Skills,
+          # rules, and MCP servers are declared once through the
+          # workspace.claude.* namespace and once through
+          # workspace.agent.* fanned out via workspace.harnesses, so the
+          # check can ask the real Claude Code CLI about both deployment
+          # paths at once.  The stdio commands exit before the MCP
+          # handshake (deterministic offline); the remote host does not
+          # resolve.  Every server merges into the single root .mcp.json;
+          # the agent-fanned skill is frontmatter-less (Claude Code's
+          # name default is the directory name).
+          wsClaudeRegistration = pkgs.writeText "ws-claude-registration.nix" ''
+            { pkgs, utils, workspaces }:
+            let skill-repo = ${./checks/fixtures/skill-repo}; in
+            { workspaces."cl-reg" = {
+                workspace.claude.skills."my-skill" = utils.repo skill-repo "skills/my-skill";
+                workspace.claude.rules."namespaced-rule.md" = "namespaced rule text\n";
+                workspace.claude.mcpServers.namespaced-server = {
+                  command = "/bin/sh";
+                  args    = [ "-c" "exit 1" ];
+                  env     = { CL_NAMESPACED = "yes"; };
+                };
+                workspace.claude.mcpServers.remote-server = {
+                  url     = "https://example.invalid/mcp";
+                  headers = { Authorization = "Bearer claude-secret"; };
+                };
+                workspace.harnesses = [ "claude" ];
+                workspace.agent.skills."agent-skill/SKILL.md" = "Agent-fanned skill body.\n";
+                workspace.agent.skills."agent-skill/references/nested.md" = "agent-skill nested reference\n";
+                workspace.agent.rules."agent-rule.md" = "agent rule text\n";
+                workspace.agent.mcpServers.agent-server = {
+                  command = "/bin/sh";
+                  args    = [ "-c" "exit 1" ];
+                  env     = { CL_AGENT = "yes"; };
                 };
               }; }
           '';
@@ -2383,6 +2429,126 @@ print("opencode mcp add output matches alice's rendering")
 PYEOF
 
               echo "PASS: opencode-registration verified"
+              touch $out
+            '';
+
+          # ------------------------------------------------------------------
+          # claude-registration
+          #
+          # Provisions the wsClaudeRegistration fixture — skills, rules,
+          # and MCP servers declared once through workspace.claude.* and
+          # once through workspace.agent.* fanned out via
+          # workspace.harnesses — into a temporary target, then verifies
+          # the deployment against the REAL Claude Code CLI (2.1.318):
+          #
+          #   - `claude --version` prints the pinned version (proving the
+          #     unmodified Bun ELF + glibc-loader wrapper runs here);
+          #   - `claude mcp list` reports every provisioned MCP server
+          #     with its command line or url (project servers in an
+          #     untrusted folder are listed pending approval without any
+          #     connection attempt — deterministic offline, exit 0; only
+          #     names and commands are asserted, never the status glyph
+          #     or prose, which vary by approval state);
+          #   - `claude mcp get` reports the exact command, args, and env
+          #     of the stdio servers and the remote url with header
+          #     names;
+          #   - replaying the fixture servers through
+          #     `claude mcp add --scope project` in a scratch directory
+          #     yields .mcp.json entries structurally identical to
+          #     alice's rendering (Claude Code's writer marks stdio
+          #     entries with an explicit `"type": "stdio"`; alice's
+          #     typeless form is the documented stdio default, so the
+          #     comparison drops the marker — http entries match
+          #     exactly);
+          #   - skills and rules sit at .claude/skills/ and .claude/rules/
+          #     with the fixture content (Claude Code offers no
+          #     non-authenticating skills or rules listing to ask —
+          #     filesystem-only assertions, bob's precedent).
+          #
+          # Claude Code runs offline with a scratch HOME (it writes
+          # ~/.claude.json and ~/.claude/backups/),
+          # ANTHROPIC_API_KEY/ANTHROPIC_AUTH_TOKEN/
+          # CLAUDE_CODE_OAUTH_TOKEN unset, and
+          # CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 plus
+          # DISABLE_TELEMETRY=1 pinning away nonessential traffic.  It
+          # reads the project-scope .mcp.json by walking up from the
+          # cwd, so the check cds into the target.
+          # ------------------------------------------------------------------
+          claude-registration =
+            let ws = mkEngine {} "cl-reg" wsClaudeRegistration; in
+            pkgs.runCommand "claude-registration" {
+              nativeBuildInputs = [ ws self.packages.${system}.claude pkgs.python3 ];
+            } ''
+              set -euo pipefail
+              target=$(mktemp -d)
+              scratch=$(mktemp -d)
+              export HOME="$scratch"
+              unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN
+              export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+              export DISABLE_TELEMETRY=1
+              cd "$target"
+
+              workspace-cl-reg "$target" > /dev/null
+
+              # Version — proves the unmodified ELF + loader wrapper
+              # runs in the sandbox.
+              vout=$(claude --version)
+              printf '%s\n' "$vout" | grep -q '2\.1\.318'
+
+              # Skills and rules at the loader's canonical paths, deployed
+              # by both declaration syntaxes, nested files included.
+              test -f "$target/.claude/skills/my-skill/SKILL.md"
+              test -f "$target/.claude/skills/my-skill/references/nested.md"
+              test -f "$target/.claude/skills/agent-skill/SKILL.md"
+              test -f "$target/.claude/skills/agent-skill/references/nested.md"
+              grep -q 'namespaced rule text' "$target/.claude/rules/namespaced-rule.md"
+              grep -q 'agent rule text'     "$target/.claude/rules/agent-rule.md"
+
+              # MCP registration, reported by the real Claude Code CLI:
+              # untrusted-folder project servers list pending approval
+              # without connecting (offline-deterministic, exit 0).  Only
+              # names and command lines are asserted — never the status
+              # glyph or prose.
+              list=$(claude mcp list)
+              printf '%s\n' "$list" | grep -qF 'namespaced-server: /bin/sh -c exit 1'
+              printf '%s\n' "$list" | grep -qF 'agent-server: /bin/sh -c exit 1'
+              printf '%s\n' "$list" | grep -qF 'remote-server: https://example.invalid/mcp (HTTP)'
+
+              # Exact server detail as loaded by the real Claude Code.
+              get=$(claude mcp get namespaced-server)
+              printf '%s\n' "$get" | grep -qF 'Command: /bin/sh'
+              printf '%s\n' "$get" | grep -qF 'Args: -c exit 1'
+              printf '%s\n' "$get" | grep -qF 'CL_NAMESPACED=yes'
+              geta=$(claude mcp get agent-server)
+              printf '%s\n' "$geta" | grep -qF 'Command: /bin/sh'
+              printf '%s\n' "$geta" | grep -qF 'Args: -c exit 1'
+              printf '%s\n' "$geta" | grep -qF 'CL_AGENT=yes'
+              getr=$(claude mcp get remote-server)
+              printf '%s\n' "$getr" | grep -qF 'https://example.invalid/mcp'
+              printf '%s\n' "$getr" | grep -qF 'Authorization'
+
+              # Round-trip: Claude Code's own `mcp add --scope project`
+              # writes .mcp.json entries structurally identical to
+              # alice's rendering.
+              roundtrip=$(mktemp -d)
+              cd "$roundtrip"
+              claude mcp add --scope project namespaced-server -e CL_NAMESPACED=yes -- /bin/sh -c 'exit 1' > /dev/null
+              claude mcp add --scope project --transport http remote-server https://example.invalid/mcp --header 'Authorization: Bearer claude-secret' > /dev/null
+              python3 - "$target/.mcp.json" "$roundtrip/.mcp.json" <<'PYEOF'
+import json, sys
+alice = json.load(open(sys.argv[1]))["mcpServers"]
+cc = json.load(open(sys.argv[2]))["mcpServers"]
+# Claude Code's writer marks stdio entries with an explicit "type":
+# "stdio"; alice's typeless form is the documented stdio default ("an
+# entry with no type is a stdio server").  Compare with the marker
+# dropped; http entries must match exactly.
+cc_stdio = dict(cc["namespaced-server"]); cc_stdio.pop("type", None)
+assert alice["namespaced-server"] == cc_stdio, (alice["namespaced-server"], cc_stdio)
+assert alice["remote-server"] == cc["remote-server"], (alice["remote-server"], cc["remote-server"])
+print("claude mcp add output matches alice's .mcp.json")
+PYEOF
+
+              echo "PASS: claude-registration verified"
               touch $out
             '';
         }

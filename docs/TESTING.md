@@ -202,6 +202,53 @@ Notes on placement and the version pin:
 
 ---
 
+## Claude Code registration check
+
+`checks.x86_64-linux.claude-registration` (x86_64-linux only — it drives
+`packages.claude`, a Bun-compiled x86_64-linux ELF) provisions a fixture
+workspace with skills, rules, and MCP servers — stdio and remote — declared
+once through the `workspace.claude.*` namespace and once through
+`workspace.agent.*` with `workspace.harnesses = [ "claude" ];` — into a
+temporary target, then asks the **real Claude Code CLI** (`packages.claude`,
+`@anthropic-ai/claude-code` 2.1.318) what it sees there. Claude Code
+discovers the project-scope `.mcp.json` by walking up from the cwd, so the
+check `cd`s into the target and runs with a scratch `HOME` (it writes
+`~/.claude.json` and `~/.claude/backups/`), with
+`ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` / `CLAUDE_CODE_OAUTH_TOKEN`
+unset and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` plus
+`DISABLE_TELEMETRY=1` pinning away nonessential traffic.
+
+### Pinned inspection surface (`@anthropic-ai/claude-code` 2.1.318)
+
+Empirically pinned against the packaged CLI — offline, no credentials, fresh
+`HOME`:
+
+| Command | Reports | Notes |
+|---|---|---|
+| `claude --version` | `2.1.318 (Claude Code)` | smoke: the unmodified Bun ELF runs through the nix glibc loader |
+| `claude mcp list` | every server in the project `.mcp.json`, one per line: `<name>: <command> <args…> - ⏸ Pending approval …` for stdio, `<name>: <url> (HTTP) - …` for remote | project servers in an untrusted folder are listed **pending approval without any connection attempt** — deterministic offline, exit 0 (despite the `Checking MCP server health…` preamble); the check asserts names and command lines only, never the `⏸` glyph or status prose, which vary by approval state |
+| `claude mcp get <name>` | scope, status, type, then `Command:` / `Args:` / env lines for stdio servers, url and headers for HTTP ones | works for pending-approval project servers; the check asserts the exact command, args, and env values, and url plus header names for the remote (header *values* are redacted by the `mcp add` console output as `[REDACTED]`; `mcp get` prints them, but name-only assertions keep the check robust) |
+| `claude mcp add --scope project <name> -e K=V -- <cmd> <args…>` and `claude mcp add --scope project --transport http <name> <url> --header "K: V"` | writes `./.mcp.json` in exactly the `{"mcpServers": …}` shape alice renders | round-trip proof of the file format; Claude Code's stdio writer adds an explicit `"type": "stdio"` marker that alice's typeless form omits (the documented default — an entry with no type is a stdio server), so the structural comparison drops the marker; http entries match exactly |
+
+Notes on skills/rules assertions and the license:
+
+- Claude Code 2.x offers no non-authenticating skills or rules listing
+  (starting a session requires auth), so skills and rules are asserted
+  **filesystem-only** at `.claude/skills/` and `.claude/rules/` — bob's
+  precedent. The loader contract is Anthropic-documented: a skill is a
+  directory containing `SKILL.md`, named by the frontmatter or — when the
+  frontmatter is absent — the directory name (the fixture exercises both);
+  rules are the files under `.claude/rules/`.
+- `packages.claude` is **unfree** ("© Anthropic PBC. All rights
+  reserved."), but the flake's nixpkgs imports already set `allowUnfree`
+  (the bob package set the precedent), so `nix flake check` is unaffected.
+
+| Check | Scenario | Passes when |
+|---|---|---|
+| `claude-registration` | provision the fixture into a temp target, `cd` into it, run `claude --version`, `claude mcp list`, `claude mcp get` for all three servers, and replay the fixture servers through `claude mcp add --scope project` in a scratch dir | the pinned version prints; every provisioned MCP server is listed with its command line or url (pending-approval semantics, exit 0); `mcp get` reports the exact command/args/env and the remote url with header names; Claude Code's own `mcp add` output is structurally identical to alice's `.mcp.json` (stdio `"type": "stdio"` marker dropped, http exact); both skills — nested references included — and both rules sit at the loader's canonical paths with the expected content |
+
+---
+
 ## Docker tests
 
 Tests covering Docker image build and runtime (Tests 2–9) have moved to

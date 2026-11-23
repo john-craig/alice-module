@@ -1,7 +1,7 @@
 # alice-module
 
 **Alice Nix Module** — a Nix flake that provides a declarative harness for
-setting up agent workspaces (Bob, OpenCode, and other coding-agent harnesses).
+setting up agent workspaces (Bob, Claude Code, OpenCode, and other coding-agent harnesses).
 It ships two complementary usage modes:
 
 | Mode | How | When to use |
@@ -173,7 +173,7 @@ link.
 | `--system <sys>` | `-s` | Nix system string. Defaults to `builtins.currentSystem`. |
 | `--native` | | Force `workspace.native = true`, overriding the module declaration. |
 | `--no-native` | | Force `workspace.native = false`, overriding the module declaration. |
-| `--harness <name>` | | Override `workspace.harnesses` — the target harnesses receiving `workspace.agent.*` assets — for this invocation only. Repeatable; repeated names collapse. Currently supported: `bob`, `opencode`. |
+| `--harness <name>` | | Override `workspace.harnesses` — the target harnesses receiving `workspace.agent.*` assets — for this invocation only. Repeatable; repeated names collapse. Currently supported: `bob`, `claude`, `opencode`. |
 | `--host-binaries <file>` | | Path to the host binaries manifest. Defaults to `.alice/host-binaries` in the target directory. |
 | `--dry-run` | | Show planned writes, links, and removals; change nothing (the lock, ignore file, and repository configuration are left untouched). |
 | `--force` | | Also remove adopted or user-modified orphans that cleanup would otherwise preserve. |
@@ -358,12 +358,15 @@ file declared in its configuration.
 flake.nix                        Flake definition; exposes lib, packages, checks, devShells, and apps
 modules/
   workspaces.nix                 Core mkWorkspace engine
-  harnesses/                     Extracted harness modules (bob.nix, opencode.nix: harness
-                                 table record, MCP renderer, config-document builder,
-                                 alwaysAllow capability, option fragments)
+  harnesses/                     Extracted harness modules (bob.nix, claude.nix,
+                                 opencode.nix: harness table record, MCP renderer,
+                                 config-document builder, alwaysAllow capability,
+                                 option fragments)
 packages/
   alice/                         The alice CLI (alice init, alice switch)
   bob/                           The @ibm/bob harness CLI (Bob Shell), used by flake checks
+  claude/                        The Claude Code harness CLI (Anthropic 2.1.318, unfree),
+                                 used by flake checks (x86_64-linux only)
   opencode/                      The OpenCode harness CLI (opencode-ai 1.19.5), used by
                                  flake checks (x86_64-linux only)
   hello/                         Sample package (hello-world shell script)
@@ -471,6 +474,23 @@ marked unfree (the flake's nixpkgs imports set `allowUnfree = true`), and the
 license agreement is presented at runtime (`bob --show-license`,
 `--accept-license`).  Note Bob requires a writable `HOME` — it creates
 `~/.bob/settings` on startup.
+
+### `packages.<system>.claude`
+
+The [Claude Code](https://github.com/anthropics/claude-code) harness CLI
+(`@anthropic-ai/claude-code` 2.1.318) — the agent the `workspace.claude.*` /
+`workspace.agent.*` options provision for.  Packaged from the
+`claude-code-linux-x64` npm tarball (the main `claude-code` package is an
+`install.cjs` stub; the platform package carries the real binary plus its
+license): the Bun-compiled ELF is installed **unmodified** (`dontStrip`,
+`dontPatchELF` — stdenv fixup corrupts the Bun payload) and invoked through
+the nix glibc loader.  **Unfree** ("© Anthropic PBC. All rights reserved.";
+the flake's nixpkgs imports set `allowUnfree = true`, the bob precedent).
+Used by the `claude-registration` flake check to verify alice-deployed
+`.claude/` assets with the real Claude Code CLI; also runnable directly
+(`nix run .#claude -- --version`).  Claude Code needs a writable `HOME`
+(it writes `~/.claude.json` and `~/.claude/backups/`).  Exposed on
+`x86_64-linux` only — the platform tarball is an x86_64-linux ELF.
 
 ### `packages.<system>.opencode`
 
@@ -583,6 +603,17 @@ The agent namespace and the Bob integration add their own checks:
   and environment), and OpenCode's own `mcp add` writes a server entry
   structurally identical to alice's rendered one. The pinned inspection
   surface is documented in [`docs/TESTING.md`](docs/TESTING.md).
+- **`claude-registration`** — provisions skills, rules, and MCP servers
+  (stdio and remote) through both the `workspace.claude.*` and the
+  `workspace.agent.*` syntaxes, then verifies the deployment with the real
+  Claude Code CLI (`packages.claude`): `mcp list` names every provisioned
+  server with its command line, `mcp get` reports the exact command, args,
+  env, and remote url with header names, and Claude Code's own
+  `mcp add --scope project` writes `.mcp.json` entries structurally
+  identical to alice's rendered ones (skills and rules are asserted at
+  `.claude/skills/` and `.claude/rules/` — Claude Code offers no
+  non-authenticating listing). The pinned inspection surface is documented
+  in [`docs/TESTING.md`](docs/TESTING.md).
 
 ---
 
@@ -794,6 +825,10 @@ All options default to `{}`; a harness's MCP config file is only written when
 its `mcpServers` option is non-empty — except OpenCode's, which is also
 written when rules are declared (see below).
 
+Claude Code, like Bob, natively loads `.claude/rules/` and `.claude/skills/`
+and reads the project-root `.mcp.json` as its project-scope MCP config — no
+wiring mechanism is needed.
+
 For OpenCode, every deployed rule file — declared under
 `workspace.opencode.rules` or fanned out from `workspace.agent.rules` — is
 additionally referenced from the `instructions` array of the generated
@@ -892,14 +927,15 @@ workspace.harnesses = [ "bob" ];
 workspace.agent.skills."my-generic-skill" = utils.repo my-repo "skills/my-skill";
 ```
 
-`workspace.harnesses` is a list of harness names — currently `bob` and
-`opencode`, the set defined by the extracted harness modules in
+`workspace.harnesses` is a list of harness names — currently `bob`,
+`claude`, and `opencode`, the set defined by the extracted harness modules in
 `modules/harnesses/`. Unknown names fail evaluation with the supported
 values listed; repeated names collapse. The fan-out:
 
 - **rules** deploy under each target harness's rules location (directory-mode
-  harnesses only — Bob and OpenCode today; concatenating harnesses are not
-  yet supported and fail evaluation with an explicit error);
+  harnesses only — Bob, Claude Code, and OpenCode today; concatenating
+  harnesses are not yet supported and fail evaluation with an explicit
+  error);
 - **skills** deploy under each target's skills directory;
 - **mcpServers** merge with each target harness's own `mcpServers` into that
   harness's single native config file. A server name declared under both
@@ -1162,6 +1198,9 @@ alice switch --harness bob
 
 # Fan agent assets out to OpenCode for this run only
 alice switch --harness opencode
+
+# Fan agent assets out to Claude Code for this run only
+alice switch --harness claude
 
 # Preview the effective harness list
 alice switch --harness bob --dry-run   # → "Agent-namespace harnesses: bob"
