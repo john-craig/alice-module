@@ -90,6 +90,35 @@
         (import ./modules/workspaces.nix { inherit pkgs flakeRoot; }).mkWorkspace;
 
       # -----------------------------------------------------------------------
+      # lib.fetchFromGithubEnterprise
+      #
+      # Fetch private source from a GitHub Enterprise host (github.ibm.com
+      # and friends) as a hash-pinned unpacked-source derivation,
+      # authenticating through the invoking user's gh CLI: the fetch
+      # verifies the domain's host is gh-authenticated, assembles a
+      # temporary .netrc from `gh api user` / `gh auth token`, downloads
+      # the API tarball with curl --netrc-file, strips the GitHub archive
+      # root, and removes the netrc when done.  Impure on the first,
+      # credential-holding machine; hash-pinned for everyone after that.
+      #
+      # Usage (in a downstream flake or workspace.nix):
+      #
+      #   source = inputs.alice-module.lib.fetchFromGithubEnterprise {
+      #     domain = "https://github.ibm.com";
+      #     owner = "my-owner";
+      #     repo = "my-repo";
+      #     rev = "<commit sha>";
+      #     hash = "sha256-…";
+      #   };
+      #
+      # See lib/fetchFromGithubEnterprise.nix for the full contract
+      # (impurity, sandbox requirements, and hermetic overrides).
+      # -----------------------------------------------------------------------
+      lib.fetchFromGithubEnterprise = import ./lib/fetchFromGithubEnterprise.nix {
+        inherit nixpkgs;
+      };
+
+      # -----------------------------------------------------------------------
       # workspaceModules
       #
       # System-independent module file paths consumers can import into their
@@ -707,6 +736,65 @@
           # discoverable through the ambient PATH that the provisioning
           # scripts' wrappers preserve.
           gcrootCheckInputs = cleanupCheckInputs ++ [ mockNixStore ];
+
+          # ----------------------------------------------------------------
+          # GitHub Enterprise fetcher fixtures
+          #
+          # The fetcher is checked end-to-end without any network or
+          # credentials: the "enterprise host" is a file:// tree shaped
+          # like the GHES tarball API path, serving a deterministic
+          # fixture tarball, and gh is a mock (mkMockGh) answering the
+          # three invocations the fetch script makes.
+          # ----------------------------------------------------------------
+          gheFixtureRev = "0123456789abcdef0123456789abcdef01234567";
+          gheFixtureRoot = "my-owner-my-repo-${gheFixtureRev}";
+
+          gheFixtureTarball = pkgs.runCommand "ghe-fixture-tarball" {
+            nativeBuildInputs = [ pkgs.gnutar pkgs.gzip ];
+          } ''
+            root="${gheFixtureRoot}"
+            mkdir -p "$root/skills/demo"
+            printf '%s\n' 'GHE fixture readme' > "$root/README.md"
+            printf '%s\n' 'GHE fixture skill body' > "$root/skills/demo/SKILL.md"
+            # Deterministic archive — sorted entries, fixed mtimes and
+            # owner, no gzip timestamp — because the fetcher's pinned
+            # output hash is computed over what this unpacks to.
+            tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
+                -C . -cf - "$root" | gzip -n > "$out"
+          '';
+
+          gheFixtureTree = pkgs.runCommand "ghe-fixture-api-tree" {} ''
+            mkdir -p "$out/api/v3/repos/my-owner/my-repo/tarball"
+            cp ${gheFixtureTarball} "$out/api/v3/repos/my-owner/my-repo/tarball/${gheFixtureRev}"
+          '';
+
+          # Mock gh: answers exactly the three invocations the fetch
+          # script makes, keyed to `host` (the mock cannot discover the
+          # host from `auth status`, so it is baked in — for the e2e
+          # check that host is a file:// store path).  GH_MOCK_UNAUTH
+          # switches `auth status` to reporting a host that is not ours
+          # (the bail path); GH_MOCK_LOG records argv for the lifecycle
+          # check's assertions.
+          mkMockGh = host: pkgs.writeShellScriptBin "gh" ''
+            if [ -n "''${GH_MOCK_LOG:-}" ]; then
+              printf '%s\n' "$*" >> "$GH_MOCK_LOG"
+            fi
+            case "$1 $2" in
+              "auth status")
+                if [ -n "''${GH_MOCK_UNAUTH:-}" ]; then
+                  printf '{"hosts":{"other.example.com":[{"state":"success","login":"someone"}]}}\n'
+                else
+                  printf '{"hosts":{"${host}":[{"state":"success","login":"mock-login","tokenSource":"mock"}]}}\n'
+                fi
+                ;;
+              "auth token") printf '%s\n' 'mock-token-abcdef0123456789' ;;
+              "api user")   printf '%s\n' 'mock-login' ;;
+              *) echo "mock gh: unexpected invocation: $*" >&2; exit 2 ;;
+            esac
+          '';
+
+          fetchFromGithubEnterprise =
+            import ./lib/fetchFromGithubEnterprise.nix { inherit nixpkgs; };
 
         in
         {
@@ -2313,6 +2401,194 @@ PYEOF
             echo "PASS: alice-clean-cli verified"
             touch $out
           '';
+
+          # ------------------------------------------------------------------
+          # github-enterprise-fetcher
+          #
+          # End-to-end exercise of lib.fetchFromGithubEnterprise, fully
+          # hermetic: the "enterprise host" is a file:// fixture tree
+          # shaped like the GHES tarball API path and gh is a mock
+          # (mkMockGh), so building the fetcher's fixed-output derivation
+          # proves the whole pipeline — auth check → netrc assembly →
+          # curl fetch → unpack → archive-root strip → pinned hash —
+          # with no network and no credentials.  The sentinel files must
+          # sit at the top level of the fetched output.
+          # ------------------------------------------------------------------
+          github-enterprise-fetcher =
+            let
+              fetched = fetchFromGithubEnterprise {
+                inherit pkgs;
+                domain = "file://${gheFixtureTree}";
+                owner = "my-owner";
+                repo = "my-repo";
+                rev = gheFixtureRev;
+                # Pinned from the fixed-output derivation's `got:` hash
+                # (lib.fakeHash + one build).  Stable because the
+                # fixture tarball is deterministic (sorted, epoch
+                # mtimes) and the install step is a rename.
+                hash = "sha256-/g9O1jEx+MCYsmjzqU9t8ccG2AQHJnGGunYW3kkAjdY=";
+                gh = mkMockGh "${gheFixtureTree}";
+                # The mock needs no gh config; passing this skips the
+                # invoking-user resolution so the check never depends
+                # on the build user.
+                ghConfigDir = "/var/empty";
+              };
+            in
+            pkgs.runCommand "github-enterprise-fetcher" {} ''
+              set -euo pipefail
+              test -f "${fetched}/README.md"
+              grep -q 'GHE fixture readme' "${fetched}/README.md"
+              test -f "${fetched}/skills/demo/SKILL.md"
+              grep -q 'GHE fixture skill body' "${fetched}/skills/demo/SKILL.md"
+              echo "PASS: github-enterprise-fetcher verified"
+              touch $out
+            '';
+
+          # ------------------------------------------------------------------
+          # github-enterprise-fetcher-netrc-lifecycle
+          #
+          # Script-level exercise of the fetcher's builder
+          # (passthru.fetchScript) against the mock gh and a mock curl,
+          # each run in its own scratch TMPDIR:
+          #
+          #   - happy path: gh is asked auth status --json hosts,
+          #     api user -q .login, and auth token --hostname <host>;
+          #     curl is invoked with --netrc-file pointing at a 0600
+          #     netrc whose machine/login/password lines match the gh
+          #     answers and the right URL; the fixture tarball is
+          #     unpacked with the archive root stripped; and the netrc
+          #     (with every other temp file) is gone after the run;
+          #   - failed fetch: the run exits non-zero and the netrc is
+          #     still cleaned up;
+          #   - unauthenticated host: the run bails before any fetch
+          #     with the instructive error naming the host and the
+          #     `gh auth login --hostname` remedy;
+          #   - the token never appears in any captured script output.
+          #
+          # The fixed-output derivation behind `script` is never built
+          # — only its fetchScript passthru is used — so it carries a
+          # placeholder hash.
+          # ------------------------------------------------------------------
+          github-enterprise-fetcher-netrc-lifecycle =
+            let
+              mockGh = mkMockGh "mock-ghe.example.com";
+              script = (fetchFromGithubEnterprise {
+                inherit pkgs;
+                domain = "https://mock-ghe.example.com";
+                owner = "my-owner";
+                repo = "my-repo";
+                rev = gheFixtureRev;
+                hash = pkgs.lib.fakeHash;
+                gh = mockGh;
+              }).fetchScript;
+            in
+            pkgs.runCommand "github-enterprise-fetcher-netrc-lifecycle" {
+              nativeBuildInputs = [ mockGh pkgs.jq pkgs.gnutar pkgs.gnugrep ];
+            } ''
+              set -euo pipefail
+              work=$(mktemp -d)
+              scratch_ok=$(mktemp -d)
+              scratch_fail=$(mktemp -d)
+              scratch_bail=$(mktemp -d)
+
+              # Mock curl: records argv, url, and the netrc facts
+              # (permissions, content), then serves the fixture tarball
+              # — or fails on demand.
+              mkdir -p "$work/bin"
+              cat > "$work/bin/curl" <<'MOCKCURL'
+              #!/bin/sh
+              set -eu
+              printf 'argv: %s\n' "$*" >> "$CURL_MOCK_LOG"
+              netrc="" out="" url=""
+              while [ $# -gt 0 ]; do
+                case "$1" in
+                  --netrc-file) netrc="$2"; shift 2 ;;
+                  -o)           out="$2";   shift 2 ;;
+                  -*)           shift ;;
+                  *)            url="$1";   shift ;;
+                esac
+              done
+              {
+                printf 'url: %s\n' "$url"
+                printf 'netrc-perms: %s\n' "$(stat -c %a "$netrc")"
+                printf 'netrc-content:\n'
+                cat "$netrc"
+              } >> "$CURL_MOCK_LOG"
+              if [ -n "''${CURL_MOCK_FAIL:-}" ]; then exit 1; fi
+              cp "$CURL_MOCK_FIXTURE" "$out"
+              MOCKCURL
+              chmod +x "$work/bin/curl"
+
+              export CURL_MOCK_LOG="$work/curl.log"
+              export CURL_MOCK_FIXTURE='${gheFixtureTarball}'
+              export GH_MOCK_LOG="$work/gh.log"
+              # Skip the invoking-user gh-config resolution: the mock
+              # needs no config and the check must not depend on the
+              # build user.
+              export GHE_GH_CONFIG_DIR="$work/gh-config"
+              export PATH="$work/bin:$PATH"
+
+              ghe_url="https://mock-ghe.example.com/api/v3/repos/my-owner/my-repo/tarball/${gheFixtureRev}"
+
+              # --- Happy path ------------------------------------------------
+              GHE_HOST="mock-ghe.example.com" GHE_URL="$ghe_url" GHE_OUT="$work/out" \
+                TMPDIR="$scratch_ok" ${script} > "$work/run-ok.log" 2>&1
+
+              test -f "$work/out/README.md"
+              grep -q 'GHE fixture readme' "$work/out/README.md"
+              test -f "$work/out/skills/demo/SKILL.md"
+
+              # gh was asked exactly the three questions.
+              grep -qF 'auth status --json hosts' "$GH_MOCK_LOG"
+              grep -qF 'api user -q .login' "$GH_MOCK_LOG"
+              grep -qF 'auth token --hostname mock-ghe.example.com' "$GH_MOCK_LOG"
+
+              # curl fetched the right URL with the netrc: 0600, correct lines.
+              grep -qF "url: $ghe_url" "$CURL_MOCK_LOG"
+              grep -qF 'netrc-perms: 600' "$CURL_MOCK_LOG"
+              grep -qF 'machine mock-ghe.example.com' "$CURL_MOCK_LOG"
+              grep -qF 'login mock-login' "$CURL_MOCK_LOG"
+              grep -qF 'password mock-token-abcdef0123456789' "$CURL_MOCK_LOG"
+              grep -qF -- '--netrc-file' "$CURL_MOCK_LOG"
+
+              # The exit trap removed the netrc and the workdir: the
+              # run's TMPDIR is empty afterwards.
+              [ -z "$(ls -A "$scratch_ok")" ]
+
+              # The token never reached the script's own output.
+              ! grep -qF 'mock-token-abcdef0123456789' "$work/run-ok.log"
+
+              # --- Failed fetch: non-zero exit, netrc still cleaned up -----
+              export CURL_MOCK_FAIL=1
+              if GHE_HOST="mock-ghe.example.com" GHE_URL="$ghe_url" \
+                   GHE_OUT="$work/out-fail" TMPDIR="$scratch_fail" \
+                   ${script} > "$work/run-fail.log" 2>&1; then
+                echo "FAIL: fetch should have exited non-zero when curl fails"
+                exit 1
+              fi
+              [ -z "$(ls -A "$scratch_fail")" ]
+              ! grep -qF 'mock-token-abcdef0123456789' "$work/run-fail.log"
+              unset CURL_MOCK_FAIL
+
+              # --- Unauthenticated host: bail before any fetch --------------
+              curl_calls_before=$(grep -c '^url: ' "$CURL_MOCK_LOG")
+              export GH_MOCK_UNAUTH=1
+              if GHE_HOST="mock-ghe.example.com" GHE_URL="$ghe_url" \
+                   GHE_OUT="$work/out-bail" TMPDIR="$scratch_bail" \
+                   ${script} > "$work/run-bail.log" 2>&1; then
+                echo "FAIL: fetch should have bailed for an unauthenticated host"
+                exit 1
+              fi
+              grep -qF "host 'mock-ghe.example.com' is not an authenticated gh host" "$work/run-bail.log"
+              grep -qF 'gh auth login --hostname mock-ghe.example.com' "$work/run-bail.log"
+              [ -z "$(ls -A "$scratch_bail")" ]
+              # No fetch was attempted after the bail.
+              [ "$(grep -c '^url: ' "$CURL_MOCK_LOG")" -eq "$curl_calls_before" ]
+              unset GH_MOCK_UNAUTH
+
+              echo "PASS: github-enterprise-fetcher-netrc-lifecycle verified"
+              touch $out
+            '';
         }
         # The opencode-registration check drives the packaged OpenCode CLI,
         # which is only built for x86_64-linux (Bun-compiled ELF).

@@ -244,8 +244,73 @@ Notes on skills/rules assertions and the license:
   (the bob package set the precedent), so `nix flake check` is unaffected.
 
 | Check | Scenario | Passes when |
-|---|---|---|
+|---|---|---|---|
 | `claude-registration` | provision the fixture into a temp target, `cd` into it, run `claude --version`, `claude mcp list`, `claude mcp get` for all three servers, and replay the fixture servers through `claude mcp add --scope project` in a scratch dir | the pinned version prints; every provisioned MCP server is listed with its command line or url (pending-approval semantics, exit 0); `mcp get` reports the exact command/args/env and the remote url with header names; Claude Code's own `mcp add` output is structurally identical to alice's `.mcp.json` (stdio `"type": "stdio"` marker dropped, http exact); both skills — nested references included — and both rules sit at the loader's canonical paths with the expected content |
+
+---
+
+## GitHub Enterprise fetcher checks
+
+`checks.<system>.github-enterprise-fetcher` and `checks.<system>.github-enterprise-fetcher-netrc-lifecycle`
+(all systems — platform-neutral) exercise `lib.fetchFromGithubEnterprise`
+without any network or credentials.  The impurity — reading the invoking
+user's gh credentials and hitting the real enterprise host — stays
+**manual** (recipe below): flake checks must build offline in the
+sandbox, so the two checks drive the exact same production code with
+mocks:
+
+- **Mock gh** (`mkMockGh host`, a `writeShellScriptBin "gh"` — the
+  `cleanupMockNix`/`mockNixStore` precedent): answers exactly the three
+  invocations the fetch script makes, keying `auth status --json hosts`
+  to a host baked in at write time (the mock cannot discover the host
+  from the invocation).  `GH_MOCK_UNAUTH` switches it to reporting an
+  unrelated authenticated host (the bail path); `GH_MOCK_LOG` records
+  argv for assertion.
+- **`file://` fixture tree** shaped like the GHES tarball API path
+  (`api/v3/repos/my-owner/my-repo/tarball/<rev>`): a deterministic
+  tarball (`tar --sort=name --mtime='@0' --owner=0 --group=0` piped
+  through `gzip -n`, single `<owner>-<repo>-<rev>/` root with sentinel
+  `README.md` and `skills/demo/SKILL.md`) served from the store.  The
+  fetcher accepts a `file://` domain precisely so this stand-in works.
+- **Mock curl** (lifecycle check only): parses the exact
+  `curl -sSfL --netrc-file <f> -o <out> <url>` invocation, records argv,
+  url, netrc permissions (`stat -c %a`), and netrc content to a log,
+  then serves the fixture tarball — or exits 1 (`CURL_MOCK_FAIL`) to
+  simulate a failed fetch.
+
+| Check | Scenario | Passes when |
+|---|---|---|
+| `github-enterprise-fetcher` | build the fetcher's fixed-output derivation with `domain = "file://<fixture tree>"`, `gh = mkMockGh <fixture host>`, `ghConfigDir = "/var/empty"` (skips invoking-user resolution so the check never depends on the build user), and the pinned fixture hash | the FOD builds — the whole pipeline (auth check → netrc assembly → curl fetch → unpack → archive-root strip → hash pinning) runs offline with no credentials — and the sentinel files sit at the top level of the fetched output |
+| `github-enterprise-fetcher-netrc-lifecycle` | run `passthru.fetchScript` directly (the same script the derivation runs) with the mock gh and mock curl in scratch `TMPDIR`s: happy path, failed fetch (`CURL_MOCK_FAIL=1`), and unauthenticated host (`GH_MOCK_UNAUTH=1`) | gh was asked exactly `auth status --json hosts`, `api user -q .login`, and `auth token --hostname <host>`; curl got the right url with `--netrc-file` pointing at a `0600` netrc whose `machine`/`login`/`password` lines match the gh answers; the fixture tarball unpacks with the archive root stripped; every run's `TMPDIR` is empty afterwards (exit-trap cleanup); the failed fetch and the bail exit non-zero, the bail message names the host and the `gh auth login --hostname` remedy, and no fetch happens after a bail; the fake token never appears in captured script output |
+
+The lifecycle check's fixed-output derivation carries a placeholder
+hash — it is never built; only its `fetchScript` passthru is used.
+
+### Manual real-host validation
+
+The pinned behavior against a real enterprise host (verified against
+`github.ibm.com` with `John-Craig/godel` @
+`b391ab04ba65ee8486b35259dede3de2a35dfe87`; the locked nixpkgs gh 2.93.0
+supports `auth status --json hosts` including keyring-sourced tokens):
+
+```bash
+# Prereq: gh authenticated for the host — gh auth login --hostname github.ibm.com
+# and Nix's default sandbox = relaxed (a machine-wide sandbox = true refuses
+# the fetcher's __noChroot fixed-output derivation).
+
+# 1) Placeholder hash → the mismatch error prints the real one
+nix build --impure --no-link --print-out-paths --expr \
+  '(builtins.getFlake "git+file://$PWD").lib.fetchFromGithubEnterprise
+   { domain = "https://github.ibm.com"; owner = "John-Craig"; repo = "godel";
+     rev = "b391ab04ba65ee8486b35259dede3de2a35dfe87";
+     hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; }'
+#    got: sha256-8rZhnyitM63VGOczcruKl8mqL9fN1Df9j0JSRlF1wWc=
+
+# 2) Rebuild with that hash pinned — succeeds, no re-download if cached
+#    …same call with hash = "sha256-8rZhnyitM63VGOczcruKl8mqL9fN1Df9j0JSRlF1wWc="
+# 3) Inspect: repo content at the top level (archive root stripped)
+ls "$out"   # AGENTS.md  Cargo.toml  flake.nix  … — no godel-<sha>/ wrapper
+```
 
 ---
 

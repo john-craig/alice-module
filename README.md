@@ -356,6 +356,9 @@ file declared in its configuration.
 
 ```
 flake.nix                        Flake definition; exposes lib, packages, checks, devShells, and apps
+lib/
+  fetchFromGithubEnterprise.nix  GitHub Enterprise source fetcher (gh-authenticated,
+                                 netrc-based, hash-pinned fixed-output derivation)
 modules/
   workspaces.nix                 Core mkWorkspace engine
   harnesses/                     Extracted harness modules (bob.nix, claude.nix,
@@ -430,6 +433,91 @@ to their repository.
 
 ```nix
 mkWs = inputs.alice-module.lib.mkWorkspaceIn pkgs self;
+```
+
+### `lib.fetchFromGithubEnterprise { … }`
+
+A fetcher for **private GitHub Enterprise repositories** — a fetchzip
+equivalent that returns the repository content unpacked at the top level
+(GitHub's `<owner>-<repo>-<sha>` archive root stripped), pinned by an SRI
+sha256 `hash`.  Authentication flows through the invoking user's
+[`gh`](https://cli.github.com) CLI:
+
+```nix
+source = inputs.alice-module.lib.fetchFromGithubEnterprise {
+  domain = "https://github.ibm.com";
+  owner = "my-owner";
+  repo = "my-repo";
+  rev = "<commit sha>";
+  hash = "sha256-…";
+};
+```
+
+| Argument | Required | Meaning |
+|---|---|---|
+| `domain` | yes | Enterprise host, e.g. `https://github.ibm.com` (scheme optional, trailing `/` tolerated) |
+| `owner` | yes | Repository owner |
+| `repo` | yes | Repository name |
+| `rev` | yes | Commit SHA to fetch |
+| `hash` | yes | SRI sha256 of the unpacked source |
+| `pkgs` | no | nixpkgs set (defaults to this flake's pinned nixpkgs) |
+| `gh` | no | gh package (defaults to `pkgs.gh`; used by hermetic checks) |
+| `ghConfigDir` | no | Explicit gh config dir (escape hatch, see below) |
+
+The fetch is a fixed-output derivation that:
+
+1. checks the domain's host is an authenticated gh host
+   (`gh auth status --json hosts`), bailing before any network fetch if
+   it is not;
+2. assembles a **temporary `.netrc`** in the build's `TMPDIR` (mode
+   `0600`, login from `gh api user`, password from `gh auth token`);
+3. downloads `${domain}/api/v3/repos/${owner}/${repo}/tarball/${rev}`
+   with `curl -sSfL --netrc-file`;
+4. unpacks it, strips the archive root, and installs the tree to `$out`;
+5. removes the netrc on exit — success or failure — so the token never
+   becomes a store path, build input, or log line.
+
+**Impurity contract.**  The *first* build needs the invoking user's gh
+authentication, so the builder runs outside the build sandbox
+(`__noChroot`, permitted on fixed-output derivations) and resolves your
+gh config from the real passwd entry.  This requires Nix's default
+`sandbox = relaxed` — a machine-wide `sandbox = true` refuses the build.
+Once the hash is pinned, any machine (or CI with a binary cache) builds
+it without credentials or special settings.  On multi-user Nix where
+builds run as `nixbld*`, the invoking user's home cannot be resolved —
+pass `ghConfigDir = "/home/you/.config/gh"` explicitly.
+
+**Pinning workflow.**  Pass a placeholder hash, build once, and read the
+`got: sha256-…` value from the hash-mismatch error:
+
+```bash
+nix build --impure --no-link --print-out-paths --expr \
+  '(builtins.getFlake "git+file:///path/to/your/flake").lib.fetchFromGithubEnterprise
+   { domain = "https://github.ibm.com"; owner = "…"; repo = "…";
+     rev = "…"; hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; }'
+# error: hash mismatch … got: sha256-XXXXXXXX…
+```
+
+An empty `hash` is rejected at evaluation time with this recipe as the
+error message.
+
+**Composing with the engine.**  The result is an ordinary source
+derivation, so it plugs straight into the workspace options — for
+example `utils.repo` for a path inside the fetched repository:
+
+```nix
+let
+  godel = inputs.alice-module.lib.fetchFromGithubEnterprise {
+    domain = "https://github.ibm.com";
+    owner = "my-owner";
+    repo = "my-repo";
+    rev = "<commit sha>";
+    hash = "sha256-…";
+  };
+in {
+  workspace.harnesses = [ "bob" ];
+  workspace.agent.skills."my-generic-skill" = utils.repo godel "skills/my-skill";
+}
 ```
 
 ### `packages.<system>.workspace-sample-workspace`
@@ -614,6 +702,28 @@ The agent namespace and the Bob integration add their own checks:
   `.claude/skills/` and `.claude/rules/` — Claude Code offers no
   non-authenticating listing). The pinned inspection surface is documented
   in [`docs/TESTING.md`](docs/TESTING.md).
+
+The GitHub Enterprise fetcher adds its own checks (both fully hermetic —
+a mock `gh` answers the three CLI invocations the fetch script makes, and
+the "enterprise host" is a `file://` fixture tree shaped like the GHES
+tarball API path):
+
+- **`github-enterprise-fetcher`** — end-to-end: builds the fetcher's
+  fixed-output derivation with the mock gh and the `file://` fixture and
+  a pinned hash, proving the whole pipeline — auth check → netrc
+  assembly → curl fetch → unpack → archive-root strip → hash pinning —
+  with no network and no credentials, then asserts the fixture's
+  sentinel files sit at the top level of the fetched output.
+- **`github-enterprise-fetcher-netrc-lifecycle`** — script-level: runs
+  the fetcher's `passthru.fetchScript` directly against the mock gh and
+  a recording mock `curl` in scratch `TMPDIR`s, asserting the exact gh
+  invocation shapes, the netrc's `machine`/`login`/`password` lines and
+  `0600` permissions during the run, cleanup after successful, failed,
+  and bailing runs, the instructive bail message (host named, `gh auth
+  login --hostname` remedy), that no fetch happens after a bail, and
+  that the token never appears in captured script output. The design and
+  the manual real-host validation recipe are documented in
+  [`docs/TESTING.md`](docs/TESTING.md).
 
 ---
 
