@@ -16,6 +16,17 @@
 # run as nixbld*, pass `ghConfigDir` (e.g. "~/.config/gh" expanded) to
 # point at the credentials explicitly.
 #
+# Alternatively, pass `userAccessTokenPathEnvVar`: the name of an
+# impure environment variable whose build-time value is the path to a
+# file containing a user access token (gho_/ghu_; e.g. a
+# CI-provisioned credential).  The token is used as the netrc
+# password and the netrc login is derived from the token itself via
+# `gh api user` — no gh config is resolved or consulted.  The variable
+# is passed to the builder through the FOD's `impureEnvVars`, so it
+# must be present in the environment of the process invoking the build
+# (e.g. `GHE_TOKEN_FILE=/run/secrets/token nix build`).  The two
+# credential sources are mutually exclusive.
+#
 # `gh` and `ghConfigDir` are overridable so hermetic flake checks can
 # drive the exact same code with a mock gh and a local file:// fixture.
 
@@ -29,6 +40,7 @@
 , pkgs ? import nixpkgs { system = builtins.currentSystem; }
 , gh ? pkgs.gh
 , ghConfigDir ? null
+, userAccessTokenPathEnvVar ? null
 , name ? "${owner}-${repo}-${rev}"
 }:
 
@@ -64,6 +76,27 @@ let
       and pass that as `hash`.
     '' else hash;
 
+  # Token-file credential source: `userAccessTokenPathEnvVar` names an
+  # impure environment variable holding the path to a file with a user
+  # access token.  It competes with `ghConfigDir` (stored gh
+  # credentials), and it must be a valid shell identifier because the
+  # fetch script expands it by name.
+  tokenVar =
+    if userAccessTokenPathEnvVar != null && ghConfigDir != null then throw ''
+      fetchFromGithubEnterprise: `userAccessTokenPathEnvVar` and
+      `ghConfigDir` are competing credential sources — pass one or the
+      other.  `userAccessTokenPathEnvVar` names an environment
+      variable holding the path to a file with a user access token;
+      `ghConfigDir` points at stored gh credentials.
+    ''
+    else if userAccessTokenPathEnvVar != null
+         && builtins.match "[A-Za-z_][A-Za-z0-9_]*" userAccessTokenPathEnvVar == null then throw ''
+      fetchFromGithubEnterprise: `userAccessTokenPathEnvVar` must be
+      the name of an environment variable (a non-empty shell
+      identifier), got "${userAccessTokenPathEnvVar}".
+    ''
+    else userAccessTokenPathEnvVar;
+
   # The fetch pipeline as a standalone script, parameterized by
   # environment so flake checks can drive it directly with mock gh /
   # curl binaries (the derivation below runs it unchanged):
@@ -74,6 +107,12 @@ let
   #   GHE_GH             gh command (default: gh, from PATH)
   #   GHE_GH_CONFIG_DIR  optional gh config dir (skips invoking-user
   #                      resolution; used by hermetic checks)
+  #   GHE_TOKEN_PATH_ENV_VAR  optional name of the environment
+  #                      variable holding the path to a file with a
+  #                      user access token (token mode: skips the gh
+  #                      config resolution and the auth-status check
+  #                      entirely; the token is the credential and the
+  #                      netrc login comes from the token itself)
   #
   # curl, jq, tar, and coreutils are resolved from PATH.
   fetchScript = pkgs.writeShellScript "fetch-from-github-enterprise" ''
@@ -81,46 +120,95 @@ let
 
     gh_cmd=''${GHE_GH:-gh}
 
-    # Locate gh's config: an explicit override wins (hermetic checks),
-    # then an ambient GH_CONFIG_DIR, then the invoking user's real
-    # home — no-chroot fixed-output builds run as the invoking user
-    # with a sanitized HOME and no /usr/bin on PATH, so getent is
-    # called by absolute path.  Failure to resolve is not fatal here;
-    # gh's own error surfaces in step 1 if it matters.
-    if [ -z "''${GH_CONFIG_DIR:-}" ]; then
-      if [ -n "''${GHE_GH_CONFIG_DIR:-}" ]; then
-        export GH_CONFIG_DIR="$GHE_GH_CONFIG_DIR"
-      elif [ -x /usr/bin/getent ]; then
-        ghe_user="$(id -un)"
-        ghe_home="$(/usr/bin/getent passwd "$ghe_user" | cut -d: -f6)"
-        if [ -n "$ghe_home" ] && [ -d "$ghe_home/.config/gh" ]; then
-          export GH_CONFIG_DIR="$ghe_home/.config/gh"
+    if [ -n "''${GHE_TOKEN_PATH_ENV_VAR:-}" ]; then
+      # Token mode: the credential is a user access token read from
+      # the file named by the impure environment variable.  No gh
+      # config is resolved or consulted — gh authenticates from the
+      # token itself, and the identification call below is the
+      # validation: an invalid or expired token bails before any
+      # fetch.  (GHE_TOKEN_PATH_ENV_VAR is non-empty in this branch,
+      # so the indirection never hits bash's empty-name error.)
+      ghe_token_path="''${!GHE_TOKEN_PATH_ENV_VAR:-}"
+      if [ -z "$ghe_token_path" ]; then
+        echo "fetchFromGithubEnterprise: environment variable '$GHE_TOKEN_PATH_ENV_VAR' (named by userAccessTokenPathEnvVar) is not set." >&2
+        echo "It must hold the path to a file containing a user access token for host '$GHE_HOST'." >&2
+        exit 1
+      fi
+      if [ ! -f "$ghe_token_path" ] || [ ! -r "$ghe_token_path" ]; then
+        echo "fetchFromGithubEnterprise: token file '$ghe_token_path' (from '$GHE_TOKEN_PATH_ENV_VAR') is missing or unreadable." >&2
+        exit 1
+      fi
+      ghe_token="$(cat "$ghe_token_path")"
+      if [ -z "$ghe_token" ]; then
+        echo "fetchFromGithubEnterprise: token file '$ghe_token_path' is empty." >&2
+        exit 1
+      fi
+      # Token families that cannot identify a user get a targeted
+      # remedy instead of a cryptic API failure.
+      case "$ghe_token" in
+        ghs_*)
+          echo "fetchFromGithubEnterprise: the token in '$ghe_token_path' is a GitHub App installation token (ghs_…), which is not a user identity." >&2
+          echo "Provide a user access token (gho_… or ghu_…) instead." >&2
+          exit 1 ;;
+        ghr_*)
+          echo "fetchFromGithubEnterprise: the token in '$ghe_token_path' is a refresh token (ghr_…), not an access token." >&2
+          echo "Provide the user access token itself (gho_… or ghu_…)." >&2
+          exit 1 ;;
+      esac
+      # Identify the token's user for the netrc login.  An env-provided
+      # token takes precedence over any stored config, so this works
+      # with no gh login on the machine at all; the token is exported
+      # for this command only, never into the wider script environment.
+      ghe_login="$(GH_HOST="$GHE_HOST" GH_ENTERPRISE_TOKEN="$ghe_token" "$gh_cmd" api user -q .login)" || {
+        echo "fetchFromGithubEnterprise: could not identify the token's user for host '$GHE_HOST'." >&2
+        echo "The token is invalid, expired, or lacks permission — provide a fresh user access token." >&2
+        exit 1
+      }
+      # The token is the netrc password; gh auth token is not invoked.
+      ghe_password="$ghe_token"
+    else
+      # Stored-config mode: locate gh's config — an explicit override
+      # wins (hermetic checks), then an ambient GH_CONFIG_DIR, then
+      # the invoking user's real home — no-chroot fixed-output builds
+      # run as the invoking user with a sanitized HOME and no
+      # /usr/bin on PATH, so getent is called by absolute path.
+      # Failure to resolve is not fatal here; gh's own error surfaces
+      # in step 1 if it matters.
+      if [ -z "''${GH_CONFIG_DIR:-}" ]; then
+        if [ -n "''${GHE_GH_CONFIG_DIR:-}" ]; then
+          export GH_CONFIG_DIR="$GHE_GH_CONFIG_DIR"
+        elif [ -x /usr/bin/getent ]; then
+          ghe_user="$(id -un)"
+          ghe_home="$(/usr/bin/getent passwd "$ghe_user" | cut -d: -f6)"
+          if [ -n "$ghe_home" ] && [ -d "$ghe_home/.config/gh" ]; then
+            export GH_CONFIG_DIR="$ghe_home/.config/gh"
+          fi
         fi
       fi
-    fi
 
-    # 1) The domain's host must be an authenticated gh host — bail
-    #    before any fetch if it is not.
-    if ! ghe_auth_json="$("$gh_cmd" auth status --json hosts 2>/dev/null)" \
-       || ! printf '%s' "$ghe_auth_json" \
-            | jq -e --arg h "$GHE_HOST" \
-                '(.hosts[$h]? // []) | map(select(.state == "success")) | length > 0' \
-                > /dev/null; then
-      echo "fetchFromGithubEnterprise: host '$GHE_HOST' is not an authenticated gh host." >&2
-      echo "Log in first:  gh auth login --hostname $GHE_HOST" >&2
-      exit 1
-    fi
+      # 1) The domain's host must be an authenticated gh host — bail
+      #    before any fetch if it is not.
+      if ! ghe_auth_json="$("$gh_cmd" auth status --json hosts 2>/dev/null)" \
+         || ! printf '%s' "$ghe_auth_json" \
+              | jq -e --arg h "$GHE_HOST" \
+                  '(.hosts[$h]? // []) | map(select(.state == "success")) | length > 0' \
+                  > /dev/null; then
+        echo "fetchFromGithubEnterprise: host '$GHE_HOST' is not an authenticated gh host." >&2
+        echo "Log in first:  gh auth login --hostname $GHE_HOST" >&2
+        exit 1
+      fi
 
-    # 2) Assemble the netrc credentials: login from gh api user,
-    #    password from gh auth token — both for this host.
-    ghe_login="$(GH_HOST="$GHE_HOST" "$gh_cmd" api user -q .login)" || {
-      echo "fetchFromGithubEnterprise: gh api user failed for host '$GHE_HOST'." >&2
-      exit 1
-    }
-    ghe_password="$("$gh_cmd" auth token --hostname "$GHE_HOST")" || {
-      echo "fetchFromGithubEnterprise: gh auth token failed for host '$GHE_HOST'." >&2
-      exit 1
-    }
+      # 2) Assemble the netrc credentials: login from gh api user,
+      #    password from gh auth token — both for this host.
+      ghe_login="$(GH_HOST="$GHE_HOST" "$gh_cmd" api user -q .login)" || {
+        echo "fetchFromGithubEnterprise: gh api user failed for host '$GHE_HOST'." >&2
+        exit 1
+      }
+      ghe_password="$("$gh_cmd" auth token --hostname "$GHE_HOST")" || {
+        echo "fetchFromGithubEnterprise: gh auth token failed for host '$GHE_HOST'." >&2
+        exit 1
+      }
+    fi
 
     # 3) Temporary netrc (mktemp → 0600, inside TMPDIR), removed by an
     #    exit trap — on success and failure alike — so the token only
@@ -159,7 +247,7 @@ let
 
 in
 
-pkgs.stdenv.mkDerivation {
+pkgs.stdenv.mkDerivation ({
   inherit name;
 
   # Fixed-output derivation: network use is permitted, and running
@@ -191,6 +279,14 @@ pkgs.stdenv.mkDerivation {
     export GHE_URL='${url}'
     export GHE_HOST='${normalized.host}'
     export GHE_OUT="$out"
-    ${lib.optionalString (ghConfigDir != null) "export GHE_GH_CONFIG_DIR='${ghConfigDir}'\n"}${fetchScript}
+    ${lib.optionalString (ghConfigDir != null) "export GHE_GH_CONFIG_DIR='${ghConfigDir}'\n"}${lib.optionalString (tokenVar != null) "export GHE_TOKEN_PATH_ENV_VAR='${tokenVar}'\n"}${fetchScript}
   '';
-}
+} // lib.optionalAttrs (tokenVar != null) {
+  # Nix's sanctioned passthrough for fixed-output derivations (the
+  # nixpkgs fetchurl http_proxy precedent): the named variable's value
+  # is taken from the environment of the process invoking the build
+  # and exported to the otherwise-sanitized builder environment.
+  # Declared only in token mode, so an unset parameter yields exactly
+  # today's derivation (no attribute, same output path).
+  impureEnvVars = [ tokenVar ];
+})

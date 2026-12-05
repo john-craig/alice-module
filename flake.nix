@@ -768,13 +768,18 @@
             cp ${gheFixtureTarball} "$out/api/v3/repos/my-owner/my-repo/tarball/${gheFixtureRev}"
           '';
 
-          # Mock gh: answers exactly the three invocations the fetch
-          # script makes, keyed to `host` (the mock cannot discover the
-          # host from `auth status`, so it is baked in — for the e2e
-          # check that host is a file:// store path).  GH_MOCK_UNAUTH
+          # Mock gh: answers exactly the invocations the fetch script
+          # makes, keyed to `host` (the mock cannot discover the host
+          # from `auth status`, so it is baked in — for the e2e check
+          # that host is a file:// store path).  GH_MOCK_UNAUTH
           # switches `auth status` to reporting a host that is not ours
           # (the bail path); GH_MOCK_LOG records argv for the lifecycle
-          # check's assertions.
+          # check's assertions.  On `api user`, GH_MOCK_EXPECT_TOKEN
+          # asserts the caller supplied that token through
+          # GH_ENTERPRISE_TOKEN (proving the script exported the token
+          # it read from the file — the token itself is never logged),
+          # and GH_MOCK_API_USER_FAIL makes the identification fail
+          # (the invalid/expired-token bail).
           mkMockGh = host: pkgs.writeShellScriptBin "gh" ''
             if [ -n "''${GH_MOCK_LOG:-}" ]; then
               printf '%s\n' "$*" >> "$GH_MOCK_LOG"
@@ -788,7 +793,17 @@
                 fi
                 ;;
               "auth token") printf '%s\n' 'mock-token-abcdef0123456789' ;;
-              "api user")   printf '%s\n' 'mock-login' ;;
+              "api user")
+                if [ -n "''${GH_MOCK_EXPECT_TOKEN:-}" ] \
+                   && [ "''${GH_ENTERPRISE_TOKEN:-}" != "$GH_MOCK_EXPECT_TOKEN" ]; then
+                  echo "mock gh: GH_ENTERPRISE_TOKEN does not match the expected token-file content" >&2
+                  exit 2
+                fi
+                if [ -n "''${GH_MOCK_API_USER_FAIL:-}" ]; then
+                  echo "mock gh: api user failure (GH_MOCK_API_USER_FAIL)" >&2
+                  exit 1
+                fi
+                printf '%s\n' 'mock-login' ;;
               *) echo "mock gh: unexpected invocation: $*" >&2; exit 2 ;;
             esac
           '';
@@ -2587,6 +2602,194 @@ PYEOF
               unset GH_MOCK_UNAUTH
 
               echo "PASS: github-enterprise-fetcher-netrc-lifecycle verified"
+              touch $out
+            '';
+
+          # ------------------------------------------------------------------
+          # github-enterprise-fetcher-user-token
+          #
+          # Script-level exercise of the fetcher's token-file mode
+          # (passthru.fetchScript) against the mock gh and a mock curl:
+          #
+          #   - happy path: with GHE_TOKEN_PATH_ENV_VAR naming a
+          #     variable that holds the path to a token file, gh is
+          #     asked api user -q .login (and never auth status or
+          #     auth token) with the token from the file supplied
+          #     through GH_ENTERPRISE_TOKEN (asserted by the mock);
+          #     curl fetches with a 0600 netrc whose login is the
+          #     mock's identification answer and whose password is the
+          #     token from the file; the netrc (with every other temp
+          #     file) is gone after the run; the token never appears
+          #     in captured output;
+          #   - bail paths, each exiting non-zero with its instructive
+          #     message and no tarball request: the named variable
+          #     unset, the token file missing or empty, a ghs_ or ghr_
+          #     token family, and an identification failure.
+          #
+          # The fixed-output derivation behind `script` is never built
+          # — only its fetchScript passthru is used — so it carries a
+          # placeholder hash.  The derivation-level impureEnvVars
+          # wiring is covered by the manual real-host recipe in
+          # docs/TESTING.md (the value comes from the environment of
+          # the process invoking the build, which a check cannot
+          # hermetically provide).
+          # ------------------------------------------------------------------
+          github-enterprise-fetcher-user-token =
+            let
+              mockGh = mkMockGh "mock-ghe.example.com";
+              script = (fetchFromGithubEnterprise {
+                inherit pkgs;
+                domain = "https://mock-ghe.example.com";
+                owner = "my-owner";
+                repo = "my-repo";
+                rev = gheFixtureRev;
+                hash = pkgs.lib.fakeHash;
+                gh = mockGh;
+                userAccessTokenPathEnvVar = "GHE_TEST_TOKEN_FILE";
+              }).fetchScript;
+            in
+            pkgs.runCommand "github-enterprise-fetcher-user-token" {
+              nativeBuildInputs = [ mockGh pkgs.jq pkgs.gnutar pkgs.gnugrep ];
+            } ''
+              set -euo pipefail
+              work=$(mktemp -d)
+              scratch_ok=$(mktemp -d)
+              scratch_bail=$(mktemp -d)
+
+              # Mock curl (the netrc-lifecycle precedent): records
+              # argv, url, and the netrc facts, then serves the
+              # fixture tarball.
+              mkdir -p "$work/bin"
+              cat > "$work/bin/curl" <<'MOCKCURL'
+              #!/bin/sh
+              set -eu
+              printf 'argv: %s\n' "$*" >> "$CURL_MOCK_LOG"
+              netrc="" out="" url=""
+              while [ $# -gt 0 ]; do
+                case "$1" in
+                  --netrc-file) netrc="$2"; shift 2 ;;
+                  -o)           out="$2";   shift 2 ;;
+                  -*)           shift ;;
+                  *)            url="$1";   shift ;;
+                esac
+              done
+              {
+                printf 'url: %s\n' "$url"
+                printf 'netrc-perms: %s\n' "$(stat -c %a "$netrc")"
+                printf 'netrc-content:\n'
+                cat "$netrc"
+              } >> "$CURL_MOCK_LOG"
+              cp "$CURL_MOCK_FIXTURE" "$out"
+              MOCKCURL
+              chmod +x "$work/bin/curl"
+
+              export CURL_MOCK_LOG="$work/curl.log"
+              export CURL_MOCK_FIXTURE='${gheFixtureTarball}'
+              export GH_MOCK_LOG="$work/gh.log"
+              # The mock gh asserts the script exported the token it
+              # read from the file when identifying (the token itself
+              # is never logged).
+              export GH_MOCK_EXPECT_TOKEN='gho_mock-token-file-credential'
+              export PATH="$work/bin:$PATH"
+
+              # The token file stands in for a CI-provisioned user
+              # access token; GHE_TEST_TOKEN_FILE is the "impure"
+              # variable naming its path.
+              token_file="$work/token"
+              printf '%s\n' 'gho_mock-token-file-credential' > "$token_file"
+
+              ghe_url="https://mock-ghe.example.com/api/v3/repos/my-owner/my-repo/tarball/${gheFixtureRev}"
+
+              # --- Happy path ------------------------------------------------
+              # Note GHE_TEST_TOKEN_FILE rides the per-command
+              # environment exactly like the impureEnvVars-injected
+              # variable does in a real build.
+              GHE_TEST_TOKEN_FILE="$token_file" \
+                GHE_TOKEN_PATH_ENV_VAR=GHE_TEST_TOKEN_FILE \
+                GHE_HOST="mock-ghe.example.com" GHE_URL="$ghe_url" \
+                GHE_OUT="$work/out" TMPDIR="$scratch_ok" \
+                ${script} > "$work/run-ok.log" 2>&1
+
+              test -f "$work/out/README.md"
+              grep -q 'GHE fixture readme' "$work/out/README.md"
+              test -f "$work/out/skills/demo/SKILL.md"
+
+              # gh identified the token's user; the stored-config
+              # surface (auth status / auth token) was never touched.
+              grep -qF 'api user -q .login' "$GH_MOCK_LOG"
+              ! grep -qF 'auth status' "$GH_MOCK_LOG"
+              ! grep -qF 'auth token' "$GH_MOCK_LOG"
+
+              # curl fetched the right URL with the netrc: 0600, login
+              # from the identification, password = the token.
+              grep -qF "url: $ghe_url" "$CURL_MOCK_LOG"
+              grep -qF 'netrc-perms: 600' "$CURL_MOCK_LOG"
+              grep -qF 'machine mock-ghe.example.com' "$CURL_MOCK_LOG"
+              grep -qF 'login mock-login' "$CURL_MOCK_LOG"
+              grep -qF 'password gho_mock-token-file-credential' "$CURL_MOCK_LOG"
+              grep -qF -- '--netrc-file' "$CURL_MOCK_LOG"
+
+              # The exit trap removed every temp file.
+              [ -z "$(ls -A "$scratch_ok")" ]
+
+              # The token never reached the script's own output.
+              ! grep -qF 'gho_mock-token-file-credential' "$work/run-ok.log"
+
+              # --- Bails: non-zero, instructive, no fetch, clean ----------
+              # expect_bail <run-log> <message needle> — runs the
+              # script with the currently exported GHE_TEST_TOKEN_FILE
+              # and asserts the bail: non-zero exit, the instructive
+              # message, no tarball request, and a clean TMPDIR.
+              expect_bail() {
+                local log="$1" needle="$2" before
+                before=$(grep -c '^url: ' "$CURL_MOCK_LOG" || true)
+                if GHE_TOKEN_PATH_ENV_VAR=GHE_TEST_TOKEN_FILE \
+                     GHE_HOST="mock-ghe.example.com" GHE_URL="$ghe_url" \
+                     GHE_OUT="$work/out-bail" TMPDIR="$scratch_bail" \
+                     ${script} > "$log" 2>&1; then
+                  echo "FAIL: fetch should have bailed ($needle)"
+                  exit 1
+                fi
+                grep -qF "$needle" "$log"
+                [ "$(grep -c '^url: ' "$CURL_MOCK_LOG" || true)" -eq "$before" ]
+                [ -z "$(ls -A "$scratch_bail")" ]
+              }
+
+              # 1. The named variable is unset (never exported).
+              expect_bail "$work/run-bail-unset.log" \
+                "environment variable 'GHE_TEST_TOKEN_FILE'"
+
+              # 2. The token file is missing.
+              export GHE_TEST_TOKEN_FILE="$work/no-such-token"
+              expect_bail "$work/run-bail-missing.log" \
+                "token file '$work/no-such-token'"
+
+              # 3. The token file is empty.
+              : > "$work/empty-token"
+              export GHE_TEST_TOKEN_FILE="$work/empty-token"
+              expect_bail "$work/run-bail-empty.log" \
+                "token file '$work/empty-token' is empty"
+
+              # 4. ghs_ installation token: not a user identity.
+              printf '%s\n' 'ghs_installation-token' > "$work/ghs-token"
+              export GHE_TEST_TOKEN_FILE="$work/ghs-token"
+              expect_bail "$work/run-bail-ghs.log" \
+                'GitHub App installation token'
+
+              # 5. ghr_ refresh token: not an access token.
+              printf '%s\n' 'ghr_refresh-token' > "$work/ghr-token"
+              export GHE_TEST_TOKEN_FILE="$work/ghr-token"
+              expect_bail "$work/run-bail-ghr.log" \
+                'refresh token'
+
+              # 6. Identification failure: invalid or expired token.
+              export GHE_TEST_TOKEN_FILE="$token_file"
+              export GH_MOCK_API_USER_FAIL=1
+              expect_bail "$work/run-bail-identify.log" \
+                "could not identify the token's user"
+              unset GH_MOCK_API_USER_FAIL
+
+              echo "PASS: github-enterprise-fetcher-user-token verified"
               touch $out
             '';
         }

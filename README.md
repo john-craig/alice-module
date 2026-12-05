@@ -463,6 +463,7 @@ source = inputs.alice-module.lib.fetchFromGithubEnterprise {
 | `pkgs` | no | nixpkgs set (defaults to this flake's pinned nixpkgs) |
 | `gh` | no | gh package (defaults to `pkgs.gh`; used by hermetic checks) |
 | `ghConfigDir` | no | Explicit gh config dir (escape hatch, see below) |
+| `userAccessTokenPathEnvVar` | no | Name of an impure environment variable holding the path to a **user access token file** (token-file mode, see below; mutually exclusive with `ghConfigDir`) |
 
 The fetch is a fixed-output derivation that:
 
@@ -486,6 +487,27 @@ Once the hash is pinned, any machine (or CI with a binary cache) builds
 it without credentials or special settings.  On multi-user Nix where
 builds run as `nixbld*`, the invoking user's home cannot be resolved —
 pass `ghConfigDir = "/home/you/.config/gh"` explicitly.
+
+**Token-file mode.**  Passing `userAccessTokenPathEnvVar =
+"GHE_TOKEN_FILE"` switches the credential source: the named impure
+environment variable must hold, at build time, the path to a file
+containing a user access token, and the derivation declares it in
+`impureEnvVars` so its value reaches the builder from the environment
+of the process invoking the build (`GHE_TOKEN_FILE=/run/secrets/token
+nix build …`).  The token becomes the netrc password, and the netrc
+login is derived **from the token itself** — `GH_HOST=<host>
+GH_ENTERPRISE_TOKEN=<token> gh api user` — so no gh login or config
+directory is needed on the machine at all (the stored-config auth
+check and config resolution are skipped; an invalid or expired token
+fails that identification call, before any fetch).  Suitable tokens:
+`gho_` (OAuth user token, what `gh auth login` itself mints) and
+`ghu_` (GitHub App user access token) identify a user; `ghs_`
+installation tokens and `ghr_` refresh tokens are rejected with a
+targeted error.  `ghu_` tokens are short-lived (~8h, App-manifest
+permissions — the tarball endpoint needs *Contents: read* and the App
+installed on the org), which suits CI: only the **first** build needs
+the credential; hash-pinned rebuilds substitute from any cache without
+it.
 
 **Pinning workflow.**  Pass a placeholder hash, build once, and read the
 `got: sha256-…` value from the hash-mismatch error:

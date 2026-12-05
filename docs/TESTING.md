@@ -251,21 +251,26 @@ Notes on skills/rules assertions and the license:
 
 ## GitHub Enterprise fetcher checks
 
-`checks.<system>.github-enterprise-fetcher` and `checks.<system>.github-enterprise-fetcher-netrc-lifecycle`
+`checks.<system>.github-enterprise-fetcher`, `checks.<system>.github-enterprise-fetcher-netrc-lifecycle`,
+and `checks.<system>.github-enterprise-fetcher-user-token`
 (all systems — platform-neutral) exercise `lib.fetchFromGithubEnterprise`
 without any network or credentials.  The impurity — reading the invoking
-user's gh credentials and hitting the real enterprise host — stays
-**manual** (recipe below): flake checks must build offline in the
-sandbox, so the two checks drive the exact same production code with
+user's gh credentials, a real token file, or hitting the real enterprise
+host — stays **manual** (recipes below): flake checks must build offline
+in the sandbox, so the checks drive the exact same production code with
 mocks:
 
 - **Mock gh** (`mkMockGh host`, a `writeShellScriptBin "gh"` — the
-  `cleanupMockNix`/`mockNixStore` precedent): answers exactly the three
+  `cleanupMockNix`/`mockNixStore` precedent): answers exactly the
   invocations the fetch script makes, keying `auth status --json hosts`
   to a host baked in at write time (the mock cannot discover the host
   from the invocation).  `GH_MOCK_UNAUTH` switches it to reporting an
   unrelated authenticated host (the bail path); `GH_MOCK_LOG` records
-  argv for assertion.
+  argv for assertion.  On `api user`, `GH_MOCK_EXPECT_TOKEN` asserts
+  the caller supplied that token through `GH_ENTERPRISE_TOKEN` —
+  proving the script exported the token it read from the file (the
+  token itself is never logged) — and `GH_MOCK_API_USER_FAIL` makes
+  the identification fail (the invalid/expired-token bail).
 - **`file://` fixture tree** shaped like the GHES tarball API path
   (`api/v3/repos/my-owner/my-repo/tarball/<rev>`): a deterministic
   tarball (`tar --sort=name --mtime='@0' --owner=0 --group=0` piped
@@ -282,9 +287,11 @@ mocks:
 |---|---|---|
 | `github-enterprise-fetcher` | build the fetcher's fixed-output derivation with `domain = "file://<fixture tree>"`, `gh = mkMockGh <fixture host>`, `ghConfigDir = "/var/empty"` (skips invoking-user resolution so the check never depends on the build user), and the pinned fixture hash | the FOD builds — the whole pipeline (auth check → netrc assembly → curl fetch → unpack → archive-root strip → hash pinning) runs offline with no credentials — and the sentinel files sit at the top level of the fetched output |
 | `github-enterprise-fetcher-netrc-lifecycle` | run `passthru.fetchScript` directly (the same script the derivation runs) with the mock gh and mock curl in scratch `TMPDIR`s: happy path, failed fetch (`CURL_MOCK_FAIL=1`), and unauthenticated host (`GH_MOCK_UNAUTH=1`) | gh was asked exactly `auth status --json hosts`, `api user -q .login`, and `auth token --hostname <host>`; curl got the right url with `--netrc-file` pointing at a `0600` netrc whose `machine`/`login`/`password` lines match the gh answers; the fixture tarball unpacks with the archive root stripped; every run's `TMPDIR` is empty afterwards (exit-trap cleanup); the failed fetch and the bail exit non-zero, the bail message names the host and the `gh auth login --hostname` remedy, and no fetch happens after a bail; the fake token never appears in captured script output |
+| `github-enterprise-fetcher-user-token` | run `passthru.fetchScript` directly in token-file mode: `GHE_TOKEN_PATH_ENV_VAR` names an exported variable (`GHE_TEST_TOKEN_FILE`) holding the path to a scratch token file, with the mock gh (asserting `GH_ENTERPRISE_TOKEN`) and mock curl; bail paths cover the named variable unset, the token file missing or empty, `ghs_`/`ghr_` token families (`GH_MOCK_API_USER_FAIL` covers identification failure) | happy path: gh is asked only `api user -q .login` — never `auth status` or `auth token` — under the token from the file; curl gets the right url with a `0600` netrc whose `login` is the identification answer and whose `password` is the token from the file; the fixture tarball unpacks; the `TMPDIR` is empty afterwards; the token never appears in captured script output; every bail exits non-zero with its instructive message and no tarball request |
 
-The lifecycle check's fixed-output derivation carries a placeholder
-hash — it is never built; only its `fetchScript` passthru is used.
+The lifecycle and user-token checks' fixed-output derivations carry a
+placeholder hash — they are never built; only their `fetchScript`
+passthru is used.
 
 ### Manual real-host validation
 
@@ -310,6 +317,50 @@ nix build --impure --no-link --print-out-paths --expr \
 #    …same call with hash = "sha256-8rZhnyitM63VGOczcruKl8mqL9fN1Df9j0JSRlF1wWc="
 # 3) Inspect: repo content at the top level (archive root stripped)
 ls "$out"   # AGENTS.md  Cargo.toml  flake.nix  … — no godel-<sha>/ wrapper
+```
+
+### Manual real-host validation — token-file mode
+
+The `impureEnvVars` wiring (the named variable passing from the
+invoking environment into the builder) cannot be exercised by a flake
+check — the value comes from the environment of the process invoking
+the build — so it is validated manually (verified against
+`github.ibm.com`; the token file held the invoking user's `gho_` token
+from `gh auth token --hostname`):
+
+```bash
+# Prereq: same sandbox = relaxed default; NO gh login needed on the
+# machine — the token file is the whole credential.
+
+# 1) A token file with a user access token (gho_/ghu_; ghs_/ghr_ bail)
+umask 077
+gh auth token --hostname github.ibm.com > ~/.local/tmp/ghe-token
+
+# 2) Placeholder hash → the mismatch error prints the real one.
+#    The variable must be present in the INVOKING environment:
+GHE_TOKEN_FILE=~/.local/tmp/ghe-token nix build --impure \
+  --no-link --print-out-paths --expr \
+  '(builtins.getFlake "git+file://$PWD").lib.fetchFromGithubEnterprise
+   { domain = "https://github.ibm.com"; owner = "John-Craig"; repo = "godel";
+     rev = "b391ab04ba65ee8486b35259dede3de2a35dfe87";
+     hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+     userAccessTokenPathEnvVar = "GHE_TOKEN_FILE"; }'
+#    got: sha256-8rZhnyitM63VGOczcruKl8mqL9fN1Df9j0JSRlF1wWc=
+
+# 3) Rebuild with that hash pinned — succeeds, and the pinned output
+#    substitutes WITHOUT the variable (only the first build needs the
+#    credential):
+#    …same call with the real hash, then:
+nix build --impure --no-link --print-out-paths --expr \
+  '… hash = "sha256-8rZhnyitM63VGOczcruKl8mqL9fN1Df9j0JSRlF1wWc="; …'
+#    (no GHE_TOKEN_FILE in the environment — instant store hit)
+
+# 4) Negative: without the variable the derivation cannot fetch —
+#    nix build --rebuild without GHE_TOKEN_FILE bails with the
+#    instructive "environment variable 'GHE_TOKEN_FILE' … is not set"
+#    error before any network access.
+
+rm ~/.local/tmp/ghe-token
 ```
 
 ---
