@@ -243,6 +243,17 @@ let
       mkdir "$GHE_OUT"
       ( cd "$ghe_work/unpacked" && mv ./* "$GHE_OUT"/ )
     fi
+
+    # GitHub archive entries carry group-writable modes (dirs 0775,
+    # files 0664).  Nix rejects group/world-writable build outputs
+    # before canonicalisation ("suspicious ownership or permission …
+    # rejecting this build output"), and tar-as-root restores archived
+    # modes verbatim — a non-root build only passes because the umask
+    # masks the bits, so the same fetch succeeds on a single-user host
+    # and fails when the build runs as root.  Strip the bits so every
+    # invoking user gets an identical output; write bits are not part
+    # of the NAR hash, so the output path is unchanged either way.
+    chmod -R go-w "$GHE_OUT"
   '';
 
 in

@@ -2792,6 +2792,113 @@ PYEOF
               echo "PASS: github-enterprise-fetcher-user-token verified"
               touch $out
             '';
+
+          # ------------------------------------------------------------------
+          # github-enterprise-fetcher-mode-normalization
+          #
+          # GitHub Enterprise archive entries carry group-writable
+          # modes (dirs 0775, files 0664), and Nix rejects group/world-
+          # writable build outputs before canonicalisation ("suspicious
+          # ownership or permission … rejecting this build output") —
+          # so a fetch whose build runs as root (tar restores archived
+          # modes verbatim) fails at registration while the same fetch
+          # passes for a non-root user, whose umask masks the bits.
+          # This check proves the fetch script normalizes the modes
+          # itself: the fixture tarball carries group-writable entries,
+          # the script runs with umask 000 (nothing else could mask
+          # them), and the installed output must carry no group/other
+          # write bits.  Write bits are not part of the NAR hash, so
+          # the normalization cannot change the pinned output path.
+          # ------------------------------------------------------------------
+          github-enterprise-fetcher-mode-normalization =
+            let
+              mockGh = mkMockGh "mock-ghe.example.com";
+              script = (fetchFromGithubEnterprise {
+                inherit pkgs;
+                domain = "https://mock-ghe.example.com";
+                owner = "my-owner";
+                repo = "my-repo";
+                rev = gheFixtureRev;
+                hash = pkgs.lib.fakeHash;
+                gh = mockGh;
+                userAccessTokenPathEnvVar = "GHE_TEST_TOKEN_FILE";
+              }).fetchScript;
+              # A fixture tarball whose entries are group-writable,
+              # exactly as real GHES tarballs are.  Not hash-pinned,
+              # so it does not need to be deterministic.
+              groupWritableTarball = pkgs.runCommand "ghe-group-writable-tarball" {
+                nativeBuildInputs = [ pkgs.gnutar pkgs.gzip ];
+              } ''
+                root="my-owner-my-repo-${gheFixtureRev}"
+                mkdir -p "$root/skills/demo"
+                printf '%s\n' 'mode fixture readme' > "$root/README.md"
+                printf '%s\n' 'mode fixture skill body' > "$root/skills/demo/SKILL.md"
+                tar --mode=go+w -C . -cf - "$root" | gzip -n > "$out"
+              '';
+            in
+            pkgs.runCommand "github-enterprise-fetcher-mode-normalization" {
+              nativeBuildInputs = [ mockGh pkgs.gnutar pkgs.gnugrep pkgs.findutils ];
+            } ''
+              set -euo pipefail
+              work=$(mktemp -d)
+
+              # Mock curl (the user-token precedent, minus the netrc
+              # logging): serves the group-writable fixture.
+              mkdir -p "$work/bin"
+              cat > "$work/bin/curl" <<'MOCKCURL'
+              #!/bin/sh
+              set -eu
+              out=""
+              while [ $# -gt 0 ]; do
+                case "$1" in
+                  -o) out="$2"; shift 2 ;;
+                  *)  shift ;;
+                esac
+              done
+              cp "$CURL_MOCK_FIXTURE" "$out"
+              MOCKCURL
+              chmod +x "$work/bin/curl"
+
+              export CURL_MOCK_FIXTURE='${groupWritableTarball}'
+              export PATH="$work/bin:$PATH"
+
+              token_file="$work/token"
+              printf '%s\n' 'gho_mock-token-file-credential' > "$token_file"
+              export GHE_TEST_TOKEN_FILE="$token_file"
+              # The derivation's buildCommand exports this switch; a
+              # check driving fetchScript directly sets it itself (the
+              # user-token check precedent).
+              export GHE_TOKEN_PATH_ENV_VAR=GHE_TEST_TOKEN_FILE
+
+              # umask 000 inside the subshell: without the script's own
+              # normalization, tar installs the archived group-writable
+              # modes verbatim — this is what a root build does (a
+              # non-root build's umask would mask them).  The check's
+              # own $out is touched outside the subshell, with the
+              # builder's normal umask.
+              (
+                umask 000
+                GHE_HOST="mock-ghe.example.com" \
+                GHE_URL="https://mock-ghe.example.com/api/v3/repos/my-owner/my-repo/tarball/${gheFixtureRev}" \
+                GHE_OUT="$work/out" \
+                  ${script} > "$work/run.log" 2>&1
+              )
+
+              test -f "$work/out/README.md"
+              grep -q 'mode fixture readme' "$work/out/README.md"
+              test -f "$work/out/skills/demo/SKILL.md"
+              grep -q 'mode fixture skill body' "$work/out/skills/demo/SKILL.md"
+
+              # No group/other write bits anywhere in the output.
+              if [ -n "$(find "$work/out" -perm /go+w -print -quit)" ]; then
+                echo "FAIL: group/world-writable entries in the fetched output:" >&2
+                find "$work/out" -perm /go+w -ls >&2
+                exit 1
+              fi
+
+              echo "PASS: github-enterprise-fetcher-mode-normalization verified"
+              touch $out
+            '';
         }
         # The opencode-registration check drives the packaged OpenCode CLI,
         # which is only built for x86_64-linux (Bun-compiled ELF).
