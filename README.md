@@ -17,7 +17,7 @@ The [`install.sh`](install.sh) script bootstraps Nix and installs the `alice`
 CLI into your Nix profile:
 
 ```bash
-git clone git+ssh://git@github.ibm.com/alice-workspaces/alice-module.git
+git clone https://github.com/john-craig/alice-module.git
 bash alice-module/install.sh
 ```
 
@@ -53,9 +53,10 @@ Platform notes:
 
   Two things to note about the Windows flow:
 
-  - alice is installed from the remote `git+ssh` flake, so your **SSH keys
-    must be set up inside the Ubuntu WSL distribution** (Windows-side keys
-    are not visible inside WSL).
+  - alice is installed over HTTPS from the public alice-module mirror on
+    github.com, so no SSH keys or credentials need to be set up inside the
+    Ubuntu WSL distribution (re-running the script after an older install
+    replaces the stale profile entry).
   - `--uninstall` can also be run from Git Bash: it removes alice and Nix
     inside the Ubuntu distribution. It asks whether to also uninstall the
     Ubuntu distribution itself — this **defaults to no**, since
@@ -81,7 +82,7 @@ template, see [Recreating a workspace from a flake](#recreating-a-workspace-from
 Or, if running directly from this flake without installing:
 
 ```bash
-nix run git+ssh://git@github.ibm.com/alice-workspaces/alice-module.git#alice -- init
+nix run git+https://github.com/john-craig/alice-module.git#alice -- init
 ```
 
 **Step 2** — edit `.alice/workspace.nix` to declare your workspace, then
@@ -127,9 +128,9 @@ The generated `.alice/workspace.nix` is a **live re-export**: it pulls the
 named workspace from the flake's `workspaceConfigurations` output via
 `builtins.getFlake`, so every `alice switch` re-evaluates the upstream
 workspace and the local project stays in sync with the flake. (Fetching
-remote references needs network — and, for `git+ssh`, SSH key — access at
-switch time.) A local flake directory works too and is embedded as an
-absolute `path:` reference:
+remote references needs network access at switch time — `git+ssh`
+references additionally need SSH keys.) A local flake directory works too
+and is embedded as an absolute `path:` reference:
 
 ```bash
 alice init --flake ~/src/my-flake --name my-ws

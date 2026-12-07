@@ -16,7 +16,7 @@
 #
 # Usage
 # -----
-#   git clone git@github.ibm.com:alice-workspaces/alice-module.git
+#   git clone https://github.com/john-craig/alice-module.git
 #   bash alice-module/install.sh
 #   bash alice-module/install.sh -y            # auto-accept the per-step
 #                                 # confirmation prompts (WSL setup, Nix
@@ -56,7 +56,9 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 # When running from a local clone we use the repo dir; otherwise the upstream URL.
 # The remote URL is also used for every install driven from native Windows:
 # the local checkout path is a Windows path that does not exist inside WSL.
-FLAKE_REF_REMOTE="git+ssh://git@github.ibm.com/alice-workspaces/alice-module.git"
+# The remote reference is the public alice-module mirror on github.com, fetched
+# over plain HTTPS — no SSH keys or credentials are required.
+FLAKE_REF_REMOTE="git+https://github.com/john-craig/alice-module.git"
 
 if [ -f "$REPO_DIR/flake.nix" ]; then
   FLAKE_REF="$REPO_DIR"
@@ -403,7 +405,9 @@ install_alice_windows() {
   info "Installing alice into the user Nix profile inside $WSL_DISTRO …"
   info "Flake reference: ${FLAKE_REF_REMOTE}#alice"
 
-  if ! should_install_alice "$(alice_profile_provider_wsl)" "in the Nix profile inside $WSL_DISTRO"; then
+  local provider
+  provider="$(alice_profile_provider_wsl)"
+  if ! should_install_alice "$provider" "in the Nix profile inside $WSL_DISTRO"; then
     info "alice is already available — nothing to do."
     return 0
   fi
@@ -411,16 +415,28 @@ install_alice_windows() {
   confirm_step "installing alice into the Nix profile inside $WSL_DISTRO" \
     "This will install the alice CLI into the user Nix profile inside the
 $WSL_DISTRO WSL distribution, from the flake reference
-${FLAKE_REF_REMOTE}#alice (an existing installation is upgraded in place)."
+${FLAKE_REF_REMOTE}#alice (an existing installation — including one from
+an older flake reference — is replaced)."
+
+  # Replace an existing alice entry before adding: `nix profile add` upgrades
+  # in place only when the entry was installed from the same flake reference
+  # and fails with a file conflict otherwise (see install_alice).
+  if [ -n "$provider" ]; then
+    info "Replacing the existing alice profile entry inside $WSL_DISTRO (it may come from an older flake reference) …"
+    wsl_sh ". \$HOME/.nix-profile/etc/profile.d/nix.sh && nix profile remove alice" \
+      || warn "No removable profile entry named 'alice' found inside $WSL_DISTRO — continuing with the install."
+  fi
 
   # `wsl.exe -- sh -c` runs a non-login, non-interactive shell that does not
   # source ~/.profile (where the single-user Nix installer registers PATH),
   # so the Nix profile script must be sourced explicitly.
   if ! wsl_sh ". \$HOME/.nix-profile/etc/profile.d/nix.sh && nix profile add ${FLAKE_REF_REMOTE}#alice"; then
     die "Failed to install alice inside $WSL_DISTRO.\n\
-Check the output above — the git+ssh flake reference requires SSH access to\n\
-github.ibm.com from inside the WSL distribution (Windows-side SSH keys are\n\
-not visible inside WSL)."
+Check the output above — the flake is fetched over HTTPS from the public\n\
+alice-module mirror on github.com, which needs no credentials; verify\n\
+network access to github.com from inside the WSL distribution. If the output\n\
+shows a profile conflict, remove the stale entry manually and re-run:\n\
+  nix profile remove alice"
   fi
 
   success "alice installed inside $WSL_DISTRO."
@@ -451,9 +467,8 @@ Next steps:
   4. Provision the workspace:
        alice switch
 
-  Note: alice is installed from a private git+ssh flake
-  (${FLAKE_REF_REMOTE}) — your SSH keys must be set up inside the
-  Ubuntu WSL distribution for it to be reachable.
+  Note: alice is installed over HTTPS from the public alice-module mirror
+  (${FLAKE_REF_REMOTE}) — no SSH keys or credentials are required.
 
   Re-running this script is safe: completed steps are skipped.
 
@@ -770,20 +785,28 @@ install_alice() {
   info "Installing alice into the user Nix profile …"
   info "Flake reference: ${FLAKE_REF}#alice"
 
-  if ! should_install_alice "$(alice_profile_provider)" "in the Nix profile"; then
+  local provider
+  provider="$(alice_profile_provider)"
+  if ! should_install_alice "$provider" "in the Nix profile"; then
     info "alice is already available — nothing to do."
     return 0
   fi
 
   confirm_step "installing alice into the user Nix profile" \
     "This will install the alice CLI into your user Nix profile from the
-flake reference ${FLAKE_REF}#alice (an existing installation is upgraded
-in place)."
+flake reference ${FLAKE_REF}#alice (an existing installation — including
+one from an older flake reference — is replaced)."
 
-  # `nix profile add` is idempotent for the same flake output:
-  # re-running it when the package is already present upgrades to the latest
-  # version rather than duplicating the entry.
-  # (`nix profile install` is a deprecated alias for `nix profile add`)
+  # Replace an existing alice entry instead of relying on `nix profile add`
+  # to upgrade it: add upgrades in place only when the entry was installed
+  # from the same flake reference, and fails with a file conflict otherwise
+  # (e.g. an entry from the former SSH-based internal remote).
+  if [ -n "$provider" ]; then
+    info "Replacing the existing alice profile entry (it may come from an older flake reference) …"
+    nix profile remove alice \
+      || warn "No removable profile entry named 'alice' found — continuing with the install."
+  fi
+
   nix profile add "${FLAKE_REF}#alice"
 
   success "alice installed."
