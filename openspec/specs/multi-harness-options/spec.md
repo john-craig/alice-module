@@ -55,30 +55,6 @@ For every harness, each `workspace.<harness>.skills` entry SHALL be provisioned 
 - **WHEN** a workspace sets `workspace.piagent.skills."helper.md" = "…"` and is provisioned
 - **THEN** the target directory SHALL contain `.pi/skills/helper.md` with that content
 
-### Requirement: concatenated single-file rules
-For harnesses whose instructions convention is a single file (`codex` and `piagent` → root `AGENTS.md`; `hermes` → root `.hermes.md`), rules entries SHALL be fragments concatenated into that one generated file:
-
-- Fragments from all harness namespaces targeting the same file SHALL be concatenated in sorted harness namespace order, then sorted attribute name order within each namespace.
-- Each fragment SHALL be preceded by a marker line of the form `<!-- alice-workspace: workspace.<harness>.rules."<key>" -->` and fragments SHALL be separated by a blank line.
-- A fragment's content SHALL come from its `text`, or from reading its `source` at evaluation time; a `source` that is not a file SHALL fail evaluation.
-- The generated file SHALL be listed in alice's dedicated ignore file (`.alice/.gitignore`) only when every contributing fragment has `dontIgnore = false`; if any fragment sets `dontIgnore = true`, the file SHALL NOT be ignored.
-
-#### Scenario: codex fragments concatenate into AGENTS.md
-- **WHEN** a workspace sets `workspace.codex.rules."b.md" = "B"` and `workspace.codex.rules."a.md" = "A"` and is provisioned
-- **THEN** the root `AGENTS.md` SHALL contain the fragment for `"a.md"` before the fragment for `"b.md"`, each preceded by its `<!-- alice-workspace: … -->` marker
-
-#### Scenario: codex and piagent fragments share AGENTS.md deterministically
-- **WHEN** a workspace sets both `workspace.codex.rules` and `workspace.piagent.rules` entries and is provisioned
-- **THEN** the root `AGENTS.md` SHALL contain all codex fragments before all piagent fragments
-
-#### Scenario: hermes rules concatenate into .hermes.md
-- **WHEN** a workspace sets `workspace.hermes.rules."main.md" = "…"` and is provisioned
-- **THEN** the target directory SHALL contain a root `.hermes.md` holding that fragment with its marker
-
-#### Scenario: any fragment opts out of gitignore
-- **WHEN** `AGENTS.md` is generated from fragments and at least one fragment sets `dontIgnore = true`
-- **THEN** `AGENTS.md` SHALL NOT appear as a line in alice's dedicated ignore file (`.alice/.gitignore`)
-
 ### Requirement: MCP server configuration rendering
 Each harness's `mcpServers` SHALL be rendered into that harness's native MCP configuration file, written only when there is something to render (see the OpenCode exception below). A server entry with `url` set SHALL be rendered in the harness's HTTP form; an entry with `command` set SHALL be rendered in its stdio form. The renderings SHALL be:
 
@@ -147,17 +123,6 @@ For the `claude`, `opencode`, `codex`, `piagent`, and `hermes` namespaces, MCP s
 - **WHEN** `workspace.codex.mcpServers."x"` sets `url = "https://mcp.example.com/"`
 - **THEN** Nix evaluation SHALL fail with an error stating that Codex supports stdio MCP servers only
 
-### Requirement: duplicate provisioning target detection
-When two or more declared sources — `workspace.file` entries, any harness rules or skills entries, concatenated rule files, or generated MCP configuration files — resolve to the same target path, evaluation SHALL fail with an error naming the target path and the conflicting option paths.
-
-#### Scenario: workspace file collides with concatenated rules
-- **WHEN** a workspace sets both `workspace.file."AGENTS.md"` and a non-empty `workspace.codex.rules`
-- **THEN** Nix evaluation SHALL fail with an error naming `AGENTS.md` and both conflicting option paths
-
-#### Scenario: distinct targets do not conflict
-- **WHEN** a workspace sets harness options whose targets are all distinct (for example claude rules and codex rules alongside a codex skill)
-- **THEN** evaluation SHALL succeed
-
 ### Requirement: bob namespace compatibility
 This change SHALL NOT alter the option names, types, defaults, or rendered output of `workspace.bob.rules`, `workspace.bob.skills`, or `workspace.bob.mcpServers`. A workspace that uses only `workspace.file`, `workspace.bob.*`, and `workspace.packages` SHALL provision an identical file tree to the pre-change engine.
 
@@ -186,3 +151,41 @@ The `sample-workspace` example SHALL include at least one rules entry, one skill
 #### Scenario: alice init template mentions harness namespaces
 - **WHEN** `alice init` is run
 - **THEN** the generated `.alice/workspace.nix` SHALL contain commented-out example lines referencing at least one non-bob harness option namespace
+
+### Requirement: unsupported asset kinds are skipped with a warning
+Each harness record in the engine's layout table SHALL declare, per asset kind, whether the harness natively supports that kind (`supports.rules`). `bob`, `claude`, and `opencode` SHALL declare rules support and provision rules unchanged; `codex`, `piagent`, and `hermes` SHALL declare no rules support. A workspace declaring rules for a harness without rules support — under that harness's own `workspace.<harness>.rules` option or fanned out from `workspace.agent.rules` via `workspace.harnesses` — SHALL evaluate successfully, SHALL NOT have those rules provisioned, SHALL NOT have the former concatenated target files (`AGENTS.md`, `.hermes.md`) written, and the provisioning script SHALL print a warning naming the harness, the asset kind, the declaring option, and the skipped entries. Every other declared asset for that harness (skills, MCP servers, packages, files) SHALL be provisioned normally.
+
+#### Scenario: codex rules are skipped with a warning
+- **WHEN** a workspace sets `workspace.codex.rules."a.md" = "A";` alongside `workspace.codex.skills` and `workspace.codex.mcpServers` entries, and is provisioned
+- **THEN** no `AGENTS.md` SHALL be written, a warning naming Codex, the rules option, and `a.md` SHALL be printed, and the skills and MCP server entries SHALL be provisioned normally
+
+#### Scenario: hermes rules are skipped with a warning
+- **WHEN** a workspace sets `workspace.hermes.rules."main.md" = "…";` and is provisioned
+- **THEN** no `.hermes.md` SHALL be written and a warning naming Hermes and the skipped entry SHALL be printed
+
+#### Scenario: agent rules skip unsupported harnesses
+- **WHEN** a workspace sets `workspace.agent.rules."r.md" = "…";` and `workspace.harnesses = [ "bob" "codex" ];` and is provisioned
+- **THEN** the rule SHALL deploy at `.bob/rules/r.md`, a warning naming Codex and the agent-rules fan-out SHALL be printed, and evaluation SHALL succeed
+
+#### Scenario: the warning appears in dry-run output
+- **WHEN** a workspace with skipped rules is provisioned with `--dry-run`
+- **THEN** the skip warning SHALL be printed and nothing SHALL be written
+
+#### Scenario: previously deployed concatenated files are reconciled away
+- **WHEN** a target directory contains an alice-recorded `AGENTS.md` from a prior concatenated deployment and the workspace is switched with this version
+- **THEN** reconciliation SHALL remove the recorded file as an orphan
+
+#### Scenario: rules declarations for unsupported harnesses still evaluate
+- **WHEN** a workspace sets `workspace.codex.rules."a.md" = "A";` and evaluates
+- **THEN** evaluation SHALL succeed (the option remains accepted for compatibility)
+
+### Requirement: duplicate provisioning targets fail evaluation
+When two or more declared sources — `workspace.file` entries, any harness rules or skills entries, or generated MCP configuration files — resolve to the same target path, evaluation SHALL fail with an error naming the target path and the conflicting option paths.
+
+#### Scenario: workspace file collides with harness rules
+- **WHEN** a workspace sets both `workspace.file.".bob/rules/x.md"` and `workspace.bob.rules."x.md" = "…"`
+- **THEN** Nix evaluation SHALL fail with an error naming `.bob/rules/x.md` and both conflicting option paths
+
+#### Scenario: distinct targets do not conflict
+- **WHEN** a workspace sets harness options whose targets are all distinct (for example claude rules and codex skills alongside a codex MCP server)
+- **THEN** evaluation SHALL succeed

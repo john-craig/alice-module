@@ -39,9 +39,13 @@ exactly as an entry whose `source` is that path.
 The workspace module SHALL expose `workspace.agent.rules`,
 `workspace.agent.skills`, and `workspace.agent.mcpServers` accepting the same
 entry shapes as the per-harness namespaces. Each declared asset SHALL be
-deployed to every harness listed in `workspace.harnesses`, in that harness's
-native format and location, exactly as if it had been declared under that
-harness's own namespace.
+deployed to every harness listed in `workspace.harnesses` that natively
+supports the asset's kind, in that harness's native format and location,
+exactly as if it had been declared under that harness's own namespace.
+Harnesses that do not support the asset's kind SHALL be skipped with a
+provisioning warning (see the unsupported-asset-kind requirement in the
+multi-harness-options capability) while the remaining harnesses provision
+normally.
 
 #### Scenario: agent skills fan out to the selected harness
 
@@ -67,6 +71,11 @@ harness's own namespace.
 
 - **WHEN** a workspace sets no `workspace.agent.*` options
 - **THEN** evaluation SHALL succeed for any valid `workspace.harnesses` value, including the default empty list
+
+#### Scenario: agent rules skip harnesses without rules support
+
+- **WHEN** a workspace sets `workspace.agent.rules."r.md" = "…";` and `workspace.agent.skills."s" = "…";` with `workspace.harnesses = [ "codex" ];` and is provisioned
+- **THEN** evaluation SHALL succeed, the skill SHALL deploy to `.codex/skills/`, the rule SHALL NOT be provisioned, and a warning naming Codex and the skipped agent rule SHALL be printed
 
 ### Requirement: workspace.harnesses option
 
@@ -141,7 +150,11 @@ by garbage-collector root registration.
 Bob's harness definition SHALL live in `modules/harnesses/bob.nix`,
 OpenCode's in `modules/harnesses/opencode.nix`, and Claude Code's in
 `modules/harnesses/claude.nix`, and the engine SHALL compose its harness
-table from such harness modules alongside the remaining inline definitions. An extraction SHALL NOT by itself change any observable
+table from such harness modules alongside the remaining inline definitions.
+Each harness record — extracted or inline — SHALL declare, per asset kind,
+whether the harness natively supports that kind (`supports.rules`), and the
+engine SHALL consult that declaration for option documentation, provisioning,
+and agent fan-out. An extraction SHALL NOT by itself change any observable
 provisioning behavior; where a change to a harness's rendered output is
 intended, it SHALL be specified separately (the OpenCode config contract
 changes are specified in the multi-harness-options capability).
@@ -169,7 +182,12 @@ changes are specified in the multi-harness-options capability).
 #### Scenario: other harness namespaces are unchanged
 
 - **WHEN** a workspace declares options under the `codex`, `piagent`, or `hermes` namespaces
-- **THEN** their provisioning SHALL be identical to before the extraction
+- **THEN** their skills and MCP server provisioning SHALL be identical to before the capability change, and their rules SHALL be skipped with a warning per the multi-harness-options capability
+
+#### Scenario: harness records declare per-kind rules support
+
+- **WHEN** a harness record sets `supports.rules = false` and a workspace declares rules under that harness's namespace or selects it in `workspace.harnesses` with `workspace.agent.rules`
+- **THEN** the harness's `rules` option SHALL remain declared, the entries SHALL NOT be provisioned, and a provisioning warning SHALL name the harness and the skipped entries; harnesses with `supports.rules = true` SHALL provision rules unchanged
 
 ### Requirement: alice switch --harness flag
 

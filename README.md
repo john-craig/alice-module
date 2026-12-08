@@ -950,9 +950,9 @@ them provisions each harness's native files in the target directory:
 | `bob` | `.bob/rules/` | `.bob/skills/` | `.bob/mcp.json` |
 | `claude` | `.claude/rules/` | `.claude/skills/` | `.mcp.json` (project root) |
 | `opencode` | `.opencode/rule/` | `.opencode/skills/` | `.opencode/opencode.json` |
-| `codex` | concatenated into `AGENTS.md` | `.codex/skills/` | `.codex/config.toml` |
-| `piagent` | concatenated into `AGENTS.md` | `.pi/skills/` | `.pi/mcp.json` |
-| `hermes` | concatenated into `.hermes.md` | `.hermes/skills/` | `.hermes/mcp-servers.yaml` |
+| `codex` | *not supported* — skipped with a warning | `.codex/skills/` | `.codex/config.toml` |
+| `piagent` | *not supported* — skipped with a warning | `.pi/skills/` | `.pi/mcp.json` |
+| `hermes` | *not supported* — skipped with a warning | `.hermes/skills/` | `.hermes/mcp-servers.yaml` |
 
 All options default to `{}`; a harness's MCP config file is only written when
 its `mcpServers` option is non-empty — except OpenCode's, which is also
@@ -975,13 +975,23 @@ modify them (OpenCode deep-merges configs from both locations).
 - **Directory harnesses** (`bob`, `claude`, `opencode`): each entry maps to a
   file under the harness's rules directory — the attribute name is the
   relative path beneath it, exactly like `workspace.bob.rules`.
-- **Single-file harnesses** (`codex`, `piagent`, `hermes`): these harnesses
-  read one instructions file (Codex and Pi both read the root `AGENTS.md`;
-  Hermes reads the root `.hermes.md`). Entries are *fragments* concatenated
-  into that file in a deterministic order — fragments from each harness in
-  sorted namespace order (codex before piagent), sorted by attribute name
-  within each namespace — with every fragment preceded by an
-  `<!-- alice-workspace: … -->` marker line naming its source option.
+- **Harnesses without rules support** (`codex`, `piagent`, `hermes`): these
+  harnesses have no native rules location. Declarations are accepted for
+  compatibility with older configurations but are **skipped at provisioning
+  time with a warning** naming the harness and the skipped entries; every
+  other asset kind provisions normally. For standing instructions, declare
+  the file the harness reads natively as a single `workspace.file` entry
+  instead — Codex and Pi read the root `AGENTS.md`, Hermes the root
+  `.hermes.md`:
+
+  ```nix
+  workspace.file."AGENTS.md" = builtins.readFile ./AGENTS.md;
+  ```
+
+  Earlier versions concatenated rule fragments into `AGENTS.md` /
+  `.hermes.md`; that behavior is gone. A previously deployed concatenated
+  file is alice-recorded in the workspace lock, so the next `alice switch`
+  after migrating removes it as an orphan unless you re-declare it.
 
 #### Skills
 
@@ -1027,16 +1037,10 @@ Notes:
 
 - **Auto-ignore**: like every file the module writes, harness files are
   listed in alice's ignore file (`.alice/.gitignore`) unless the entry sets
-  `dontIgnore = true`. For concatenated files (`AGENTS.md`, `.hermes.md`),
-  the file is ignored only when **every** contributing fragment has
-  `dontIgnore = false` — set `dontIgnore = true` on any fragment to keep the
-  generated file trackable in git (usually what you want for `AGENTS.md`).
-- **Shared targets**: Codex and Pi share the root `AGENTS.md`; fragments
-  from both namespaces concatenate into one file that each agent reads in
-  full.
+  `dontIgnore = true`.
 - **Duplicate targets**: if two options resolve to the same target path
-  (e.g. `workspace.file."AGENTS.md"` alongside non-empty
-  `workspace.codex.rules`), evaluation fails with an error naming both
+  (e.g. `workspace.file.".bob/rules/x.md"` alongside
+  `workspace.bob.rules."x.md"`), evaluation fails with an error naming both
   option paths.
 - **Non-native mode**: all harness options obey `workspace.native = false` —
   `source`-based rule/skill entries and Nix-store-path or undeclared
@@ -1060,15 +1064,14 @@ workspace.harnesses = [ "bob" ];
 workspace.agent.skills."my-generic-skill" = utils.repo my-repo "skills/my-skill";
 ```
 
-`workspace.harnesses` is a list of harness names — currently `bob`,
-`claude`, and `opencode`, the set defined by the extracted harness modules in
-`modules/harnesses/`. Unknown names fail evaluation with the supported
-values listed; repeated names collapse. The fan-out:
+`workspace.harnesses` is a list of harness names — every harness in the
+engine's layout table (`bob`, `claude`, `codex`, `hermes`, `opencode`,
+`piagent`). Unknown names fail evaluation with the supported values listed;
+repeated names collapse. The fan-out:
 
-- **rules** deploy under each target harness's rules location (directory-mode
-  harnesses only — Bob, Claude Code, and OpenCode today; concatenating
-  harnesses are not yet supported and fail evaluation with an explicit
-  error);
+- **rules** deploy under each target harness's rules location — harnesses
+  without native rules support (Codex, Pi, Hermes) skip them with a warning
+  while the other asset kinds fan out normally;
 - **skills** deploy under each target's skills directory;
 - **mcpServers** merge with each target harness's own `mcpServers` into that
   harness's single native config file. A server name declared under both

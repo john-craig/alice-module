@@ -6,8 +6,8 @@
 # engine.  A harness module is called with `lib` and returns:
 #
 #   harness            layout record merged into the engine's harness table
-#                      (title, rulesMode, rulesTarget, skillsTarget,
-#                      mcpTarget, renderer key).
+#                      (title, supports, rulesMode, rulesTarget,
+#                      skillsTarget, mcpTarget, renderer key).
 #   mcpRenderer        srv -> rendered attrset for this harness's native MCP
 #                      configuration format.
 #   renderConfigDoc    (optional) servers -> rulePaths -> the whole generated
@@ -46,6 +46,7 @@ in
 {
   harness = {
     title        = "OpenCode";
+    supports     = { rules = true; };
     rulesMode    = "directory";
     rulesTarget  = ".opencode/rule/";
     skillsTarget = ".opencode/skills/";

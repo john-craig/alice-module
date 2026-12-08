@@ -597,11 +597,41 @@
             }
           '';
 
+          # A workspace.file entry colliding with a harness rules target
+          # must fail evaluation (both claim .bob/rules/x.md).
           wsDuplicateTarget = pkgs.writeText "ws-duplicate-target.nix" ''
+            { pkgs, utils, workspaces }:
+            { workspaces."test-ws" = {
+                workspace.file.".bob/rules/x.md" = "# hand-written\n";
+                workspace.bob.rules."x.md" = "# rule\n";
+              };
+            }
+          '';
+
+          # Agent-namespace fan-out across a supported and an unsupported
+          # rules harness: bob receives the fanned rules and skills, codex
+          # receives the skills but skips the rules with a warning (and
+          # AGENTS.md is not written).
+          wsAgentFanoutSkip = pkgs.writeText "ws-agent-fanout-skip.nix" ''
+            { pkgs, utils, workspaces }:
+            { workspaces."test-ws" = {
+                workspace.harnesses = [ "bob" "codex" ];
+                workspace.agent.rules."r.md" = "agent rule text\n";
+                workspace.agent.skills."s/SKILL.md" = "agent skill body\n";
+              };
+            }
+          '';
+
+          # The legacy AGENTS.md-collision shape: a hand-written
+          # workspace.file entry plus codex rules that used to concatenate
+          # into the same target.  The file now deploys untouched and the
+          # rules are skipped with a warning.
+          wsAgentsMdFile = pkgs.writeText "ws-agents-md-file.nix" ''
             { pkgs, utils, workspaces }:
             { workspaces."test-ws" = {
                 workspace.file."AGENTS.md" = "# hand-written\n";
                 workspace.codex.rules."a.md" = "A";
+                workspace.codex.skills."s/SKILL.md" = "codex skill body\n";
               };
             }
           '';
@@ -674,6 +704,20 @@
 
           cleanupEmptyB = mkCleanupWs "cleanup-empty-b.nix" "cleanup-empty-b" "";
 
+          # Migration shape for the deprecated rules concatenation: A
+          # provisions an alice-recorded AGENTS.md as a plain file entry
+          # (indistinguishable in the lock from a legacy concatenated
+          # deployment); B drops the declaration and must reconcile the
+          # file away as an orphan.
+          concatOrphanA = mkCleanupWs "concat-orphan-a.nix" "concat-orphan-a" ''
+            workspace.file."AGENTS.md" = "# legacy concatenation output\n";
+            workspace.codex.skills."s/SKILL.md" = "codex skill body\n";
+          '';
+
+          concatOrphanB = mkCleanupWs "concat-orphan-b.nix" "concat-orphan-b" ''
+            workspace.codex.skills."s/SKILL.md" = "codex skill body\n";
+          '';
+
           # Mocked nix for the `alice clean` CLI check: answers the system and
           # native evaluations and returns a prepared provisioning script path.
           cleanupMockNix = pkgs.writeShellScriptBin "nix" ''
@@ -698,7 +742,7 @@
 
           cleanupCheckInputs = [
             cleanupFull cleanupReduced cleanupDisabled cleanupNoRecord
-            cleanupAdoptA cleanupEmptyB
+            cleanupAdoptA cleanupEmptyB concatOrphanA concatOrphanB
             pkgs.gnugrep pkgs.gawk pkgs.coreutils
           ];
 
@@ -1069,9 +1113,11 @@
           # multi-harness-provisions-files
           #
           # A workspace exercising all five new harness namespaces must
-          # provision every expected target: rules and skills directories,
-          # the concatenated AGENTS.md / .hermes.md (with deterministic
-          # marker ordering), and each harness's native MCP config format.
+          # provision every expected target: rules and skills directories
+          # and each harness's native MCP config format.  Rules for
+          # harnesses without native rules support (codex, piagent,
+          # hermes) are skipped with a warning instead of concatenated,
+          # and the former concatenation targets are not written.
           # ------------------------------------------------------------------
           multi-harness-provisions-files =
             let ws = mkEngine {} "test-ws" wsMultiHarness; in
@@ -1079,7 +1125,7 @@
               nativeBuildInputs = [ ws pkgs.gnugrep ];
             } ''
               target=$(mktemp -d)
-              workspace-test-ws "$target"
+              workspace-test-ws "$target" 2>warn.txt
 
               fail() { echo "FAIL: $1"; exit 1; }
 
@@ -1096,20 +1142,16 @@
               grep -q "piagent skill body" "$target/.pi/skills/pi-skill/SKILL.md"          || fail "piagent skill content wrong"
               [ -f "$target/.hermes/skills/hermes-skill/SKILL.md" ]                       || fail ".hermes/skills/hermes-skill/SKILL.md missing"
 
-              # Concatenated rules files with deterministic marker order
-              [ -f "$target/AGENTS.md" ]                                                  || fail "AGENTS.md missing"
-              grep -q 'alice-workspace: workspace.codex.rules."a.md"' "$target/AGENTS.md" || fail "AGENTS.md missing codex a.md marker"
-              grep -q "codex A" "$target/AGENTS.md"                                       || fail "AGENTS.md missing codex fragment content"
-              grep -q 'alice-workspace: workspace.piagent.rules."p.md"' "$target/AGENTS.md" || fail "AGENTS.md missing piagent marker"
-              codex_line=$(grep -n 'alice-workspace: workspace.codex.rules' "$target/AGENTS.md" | head -1 | cut -d: -f1)
-              piagent_line=$(grep -n 'alice-workspace: workspace.piagent.rules' "$target/AGENTS.md" | head -1 | cut -d: -f1)
-              [ -n "$codex_line" ] && [ -n "$piagent_line" ]                              || fail "AGENTS.md markers not found"
-              [ "$codex_line" -lt "$piagent_line" ]                                       || fail "AGENTS.md marker order wrong (codex must precede piagent)"
-              a_line=$(grep -n 'alice-workspace: workspace.codex.rules."a.md"' "$target/AGENTS.md" | cut -d: -f1)
-              b_line=$(grep -n 'alice-workspace: workspace.codex.rules."b.md"' "$target/AGENTS.md" | cut -d: -f1)
-              [ "$a_line" -lt "$b_line" ]                                                 || fail "AGENTS.md fragment sort order wrong"
-              [ -f "$target/.hermes.md" ]                                                 || fail ".hermes.md missing"
-              grep -q 'alice-workspace: workspace.hermes.rules."main.md"' "$target/.hermes.md" || fail ".hermes.md missing marker"
+              # Rules for unsupported harnesses are skipped with a warning;
+              # the former concatenation targets are not written.
+              [ ! -e "$target/AGENTS.md" ]                                                    || fail "AGENTS.md must not be written for unsupported rules"
+              [ ! -e "$target/.hermes.md" ]                                                   || fail ".hermes.md must not be written for unsupported rules"
+              grep -q "Codex does not support rules" warn.txt                                  || fail "missing Codex skip warning"
+              grep -q 'workspace.codex.rules (a.md, b.md)' warn.txt                             || fail "codex skip warning must name the skipped entries"
+              grep -q "Pi does not support rules" warn.txt                                     || fail "missing Pi skip warning"
+              grep -q 'workspace.piagent.rules (p.md)' warn.txt                                 || fail "piagent skip warning must name the skipped entries"
+              grep -q "Hermes does not support rules" warn.txt                                 || fail "missing Hermes skip warning"
+              grep -q 'workspace.hermes.rules (main.md)' warn.txt                               || fail "hermes skip warning must name the skipped entries"
 
               # MCP config formats
               [ -f "$target/.mcp.json" ]                                                  || fail ".mcp.json missing"
@@ -1135,6 +1177,81 @@
               grep -q 'command: "npx"' "$target/.hermes/mcp-servers.yaml"                 || fail ".hermes/mcp-servers.yaml missing server entry"
 
               echo "PASS: multi-harness-provisions-files verified"
+              touch $out
+            '';
+
+          # ------------------------------------------------------------------
+          # agent-fanout-skips-unsupported-rules
+          #
+          # Agent-namespace fan-out across a supported (bob) and an
+          # unsupported (codex) rules harness: skills fan out to both,
+          # rules deploy only to bob, codex reports a warning naming the
+          # skipped agent rule, and AGENTS.md is not written.  The same
+          # warning fires under --dry-run, which writes nothing.
+          # ------------------------------------------------------------------
+          agent-fanout-skips-unsupported-rules =
+            let ws = mkEngine {} "test-ws" wsAgentFanoutSkip; in
+            pkgs.runCommand "agent-fanout-skips-unsupported-rules" {
+              nativeBuildInputs = [ ws pkgs.gnugrep ];
+            } ''
+              target=$(mktemp -d)
+              workspace-test-ws "$target" 2>warn.txt
+
+              fail() { echo "FAIL: $1"; exit 1; }
+
+              # Rules and skills fan out to the supporting harness.
+              [ -f "$target/.bob/rules/r.md" ]                     || fail ".bob/rules/r.md missing"
+              grep -q "agent rule text" "$target/.bob/rules/r.md"  || fail "bob agent rule content wrong"
+              [ -f "$target/.bob/skills/s/SKILL.md" ]              || fail ".bob/skills/s/SKILL.md missing"
+
+              # Skills fan out to the unsupported harness; rules do not.
+              [ -f "$target/.codex/skills/s/SKILL.md" ]            || fail ".codex/skills/s/SKILL.md missing"
+              [ ! -e "$target/.codex/rules" ]                      || fail "codex must not receive rules"
+              [ ! -e "$target/AGENTS.md" ]                         || fail "AGENTS.md must not be written"
+
+              # The skip is reported, naming the source and entries.
+              grep -q "Codex does not support rules" warn.txt      || fail "missing codex skip warning"
+              grep -q 'agent rule(s) fanned out via workspace.harnesses (r.md)' warn.txt \
+                                                              || fail "warning must name the skipped agent rule"
+
+              # Dry run reports the same warning and writes nothing.
+              dry=$(mktemp -d)
+              workspace-test-ws --dry-run "$dry" 2>dry-warn.txt
+              [ -z "$(ls -A "$dry")" ]                             || fail "dry run must not write anything"
+              grep -q "Codex does not support rules" dry-warn.txt  || fail "missing codex skip warning in dry run"
+
+              echo "PASS: agent-fanout-skips-unsupported-rules verified"
+              touch $out
+            '';
+
+          # ------------------------------------------------------------------
+          # agents-md-file-coexists-with-skipped-rules
+          #
+          # The legacy collision shape — a hand-written workspace.file
+          # AGENTS.md plus codex rules that used to concatenate into the
+          # same target — now deploys the file untouched, skips the rules
+          # with a warning, and provisions the other assets normally.
+          # ------------------------------------------------------------------
+          agents-md-file-coexists-with-skipped-rules =
+            let ws = mkEngine {} "test-ws" wsAgentsMdFile; in
+            pkgs.runCommand "agents-md-file-coexists-with-skipped-rules" {
+              nativeBuildInputs = [ ws pkgs.gnugrep ];
+            } ''
+              target=$(mktemp -d)
+              workspace-test-ws "$target" 2>warn.txt
+
+              fail() { echo "FAIL: $1"; exit 1; }
+
+              # The hand-written file deploys verbatim.
+              [ -f "$target/AGENTS.md" ]                     || fail "AGENTS.md missing"
+              grep -qxF '# hand-written' "$target/AGENTS.md" || fail "AGENTS.md content wrong"
+
+              # Other codex assets provision normally; rules are skipped.
+              [ -f "$target/.codex/skills/s/SKILL.md" ]      || fail ".codex/skills/s/SKILL.md missing"
+              grep -q "Codex does not support rules" warn.txt || fail "missing codex skip warning"
+              grep -q 'workspace.codex.rules (a.md)' warn.txt || fail "warning must name the skipped entry"
+
+              echo "PASS: agents-md-file-coexists-with-skipped-rules verified"
               touch $out
             '';
 
@@ -1311,8 +1428,9 @@ PYEOF
           # ------------------------------------------------------------------
           # duplicate-target-rejected
           #
-          # A workspace.file entry colliding with a generated concatenated
-          # rules file must throw at Nix evaluation time.
+          # A workspace.file entry colliding with a harness rules target
+          # (both claim .bob/rules/x.md) must throw at Nix evaluation
+          # time.
           # ------------------------------------------------------------------
           duplicate-target-rejected =
             let
@@ -1910,6 +2028,32 @@ PYEOF
             ! grep -qxF '.bob/skills/agent-skill/SKILL.md' "$target/.alice/.gitignore"
             test "$(awk -F'\t' '$1=="workspace"{print $2}' "$target/.alice/workspace.lock")" = "cleanup-reduced"
             echo "PASS: cleanup-removes-orphans verified"
+            touch $out
+          '';
+
+          # ------------------------------------------------------------------
+          # concat-orphan-removed
+          #
+          # Migration shape for the deprecated rules concatenation: a
+          # previously alice-recorded AGENTS.md (provisioned here as a
+          # plain file entry, which is indistinguishable in the lock from
+          # a legacy concatenated deployment) is removed as an orphan
+          # when the next switch no longer declares it, while the other
+          # assets survive.
+          # ------------------------------------------------------------------
+          concat-orphan-removed = pkgs.runCommand "concat-orphan-removed" {
+            nativeBuildInputs = cleanupCheckInputs;
+          } ''
+            set -euo pipefail
+            target=$(mktemp -d)
+            workspace-concat-orphan-a "$target" > /dev/null
+            test -f "$target/AGENTS.md"
+            test -f "$target/.codex/skills/s/SKILL.md"
+            workspace-concat-orphan-b "$target" > /dev/null
+            test ! -e "$target/AGENTS.md"
+            test -f "$target/.codex/skills/s/SKILL.md"
+            test "$(awk -F'\t' '$1=="workspace"{print $2}' "$target/.alice/workspace.lock")" = "concat-orphan-b"
+            echo "PASS: concat-orphan-removed verified"
             touch $out
           '';
 

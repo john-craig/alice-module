@@ -60,24 +60,27 @@
 #       workspace.opencode.skills."MySkill/SKILL.md" = { … };
 #       workspace.opencode.mcpServers.my-server.command = "npx";
 #
-#       # Codex — AGENTS.md (concatenated), .codex/skills/, .codex/config.toml
-#       workspace.codex.rules."fragment.md" = "…";
+#       # Codex — .codex/skills/, .codex/config.toml (no rules support:
+#       #          declarations are accepted but skipped with a warning;
+#       #          put standing instructions in a workspace.file entry
+#       #          such as AGENTS.md instead)
 #       workspace.codex.skills."MySkill/SKILL.md" = { … };
 #       workspace.codex.mcpServers.my-server.command = "npx";
 #
-#       # Pi (piagent) — AGENTS.md (concatenated), .pi/skills/, .pi/mcp.json
-#       workspace.piagent.rules."fragment.md" = "…";
+#       # Pi (piagent) — .pi/skills/, .pi/mcp.json (no rules support; see
+#       #                 the Codex note above)
 #       workspace.piagent.skills."MySkill/SKILL.md" = { … };
 #       workspace.piagent.mcpServers.my-server.command = "npx";
 #
-#       # Hermes — .hermes.md (concatenated), .hermes/skills/,
-#       #           .hermes/mcp-servers.yaml (merge fragment)
-#       workspace.hermes.rules."fragment.md" = "…";
+#       # Hermes — .hermes/skills/, .hermes/mcp-servers.yaml (merge
+#       #           fragment; no rules support; see the Codex note above)
 #       workspace.hermes.skills."MySkill/SKILL.md" = { … };
 #       workspace.hermes.mcpServers.my-server.command = "npx";
 #
 #       # Agent namespace — harness-neutral assets fanned out to every
-#       # harness listed in workspace.harnesses (currently: bob, opencode).
+#       # harness listed in workspace.harnesses (any harness in the table;
+#       # a kind a harness does not support — rules for codex, piagent,
+#       # hermes — is skipped with a warning).
 #       # The two declarations below produce the identical
 #       # .bob/skills/my-generic-skill/SKILL.md tree:
 #       workspace.harnesses = [ "bob" ];
@@ -213,10 +216,14 @@ let
   # namespace.  Option declaration, provisioning, non-native checks, and print
   # serialisation all iterate this table.
   #
+  #   supports     per-asset-kind capability flags.  `supports.rules` marks
+  #                whether the harness natively takes rules: harnesses
+  #                without support keep the option (accepted for
+  #                compatibility) but entries are skipped at provisioning
+  #                time with a warning.
   #   rulesMode   "directory" — each rules entry maps to
-  #                `<rulesTarget>/<attr name>` (a rule file).
-  #               "concat"    — rule fragments from every harness targeting
-  #                the same `rulesTarget` are concatenated into one file.
+  #                `<rulesTarget>/<attr name>` (a rule file).  Present only
+  #                on harnesses with `supports.rules = true`.
   #   skillsTarget  directory every skills entry maps into.
   #   mcpTarget     MCP configuration file rendered from mcpServers — and,
   #                 for harness modules providing `renderConfigDoc`
@@ -243,28 +250,25 @@ let
     (lib.mapAttrs (_: m: m.harness) harnessModules)
     // {
       codex = {
-        title       = "Codex";
-        rulesMode   = "concat";
-        rulesTarget = "AGENTS.md";
+        title        = "Codex";
+        supports     = { rules = false; };
         skillsTarget = ".codex/skills/";
-        mcpTarget   = ".codex/config.toml";
-        renderer    = "codex";
+        mcpTarget    = ".codex/config.toml";
+        renderer     = "codex";
       };
       piagent = {
-        title       = "Pi";
-        rulesMode   = "concat";
-        rulesTarget = "AGENTS.md";
+        title        = "Pi";
+        supports     = { rules = false; };
         skillsTarget = ".pi/skills/";
-        mcpTarget   = ".pi/mcp.json";
-        renderer    = "pi";
+        mcpTarget    = ".pi/mcp.json";
+        renderer     = "pi";
       };
       hermes = {
-        title       = "Hermes";
-        rulesMode   = "concat";
-        rulesTarget = ".hermes.md";
+        title        = "Hermes";
+        supports     = { rules = false; };
         skillsTarget = ".hermes/skills/";
-        mcpTarget   = ".hermes/mcp-servers.yaml";
-        renderer    = "hermes";
+        mcpTarget    = ".hermes/mcp-servers.yaml";
+        renderer     = "hermes";
       };
     };
 
@@ -284,12 +288,13 @@ let
       type        = lib.types.attrsOf coercedFileEntry;
       default     = {};
       description =
-        if h.rulesMode == "concat" then ''
-          ${h.title} rule fragments concatenated into `${h.rulesTarget}` in the
-          target directory.  The attribute name identifies the fragment.
-          Fragments are emitted in sorted order — after any fragments from
-          other harnesses targeting the same file — each preceded by an
-          `<!-- alice-workspace: … -->` marker line.
+        if !h.supports.rules then ''
+          ${h.title} has no native rules support.  Declarations are accepted
+          for compatibility with older configurations but are skipped at
+          provisioning time with a warning; every other asset kind
+          provisions normally.  For standing instructions, declare the file
+          the harness reads (for example `AGENTS.md`) as a single
+          `workspace.file` entry instead.
         ''
         else ''
           ${h.title} rule files written under `${h.rulesTarget}` in the target
@@ -481,16 +486,19 @@ let
 
         harnesses = lib.mkOption {
           type        = lib.types.listOf
-                          (lib.types.enum (lib.attrNames harnessModules));
+                          (lib.types.enum (lib.attrNames harnesses));
           default     = [];
           description = ''
             Harnesses that `workspace.agent.*` assets are deployed to.  The
-            supported values are exactly the extracted harness modules
-            (`modules/harnesses/`) — currently `bob`; migrating another
-            harness into that directory widens this enum automatically.
-            An empty list is only valid when no `workspace.agent.*` assets
-            are declared.  `alice switch --harness <name>` (repeatable)
-            overrides this list for one invocation.
+            supported values are every harness in the engine's layout
+            table: `bob`, `claude`, `codex`, `hermes`, `opencode`, and
+            `piagent`.  Assets of a kind a selected harness does not
+            natively support (rules for `codex`, `piagent`, and `hermes`)
+            are skipped with a provisioning warning while the rest fan out
+            normally.  An empty list is only valid when no
+            `workspace.agent.*` assets are declared.  `alice switch
+            --harness <name>` (repeatable) overrides this list for one
+            invocation.
           '';
           example = [ "bob" ];
         };
@@ -703,44 +711,26 @@ let
   #   validation.duplicateCheck — null, or a throw naming duplicate targets
   #   validation.agentHarnesses — null, or a throw naming workspace.agent and
   #                              workspace.harnesses when assets lack targets
-  #   validation.agentConcat    — null, or a throw when agent rules target a
-  #                              concat-mode harness (not yet supported)
+  #   validation.ruleSkips      — list of run-time warning messages for rules
+  #                              declared (directly or via workspace.agent)
+  #                              for harnesses without native rules support;
+  #                              the entries are skipped, everything else
+  #                              provisions normally
   #   validation.mcpServers     — list of per-server validation attrsets
   # ---------------------------------------------------------------------------
   assembleFiles = wsName: cfg:
     let
       # -----------------------------------------------------------------
-      # Concat-mode rule fragments.
-      # -----------------------------------------------------------------
-      # Harnesses with concat-mode rules and at least one fragment, in sorted
-      # harness order (codex before piagent for the shared AGENTS.md).
-      concatHarnessNames = lib.filter (hName:
-        harnesses.${hName}.rulesMode == "concat" && cfg.${hName}.rules != {}
-      ) harnessNames;
-
-      concatTargets =
-        lib.unique (map (hName: harnesses.${hName}.rulesTarget) concatHarnessNames);
-
-      # -----------------------------------------------------------------
       # Duplicate-target detection: every (target path, originating option
-      # path) claim across all sources.  Harnesses sharing a concat target
-      # emit one grouped claim — sharing is the intended behavior there.
+      # path) claim across all sources.
       # -----------------------------------------------------------------
       fileClaims = lib.mapAttrsToList
         (k: _: { path = k; origin = "workspace.file.\"${k}\""; })
         cfg.file;
 
-      concatClaims = map (target: {
-        path   = target;
-        origin = "${lib.concatStringsSep ", "
-                   (map (hName: "workspace.${hName}.rules")
-                     (lib.filter (hName: harnesses.${hName}.rulesTarget == target)
-                       concatHarnessNames))} (concatenated)";
-      }) concatTargets;
-
       harnessClaims = lib.concatMap (hName:
         let h = harnesses.${hName}; in
-        (if h.rulesMode == "directory" then
+        (if h.supports.rules then
            lib.mapAttrsToList (k: _:
              { path = "${h.rulesTarget}${k}"; origin = "workspace.${hName}.rules.\"${k}\""; })
              cfg.${hName}.rules
@@ -757,7 +747,7 @@ let
       # harness's config file is claimed exactly once, merge-aware.
       agentClaims = lib.concatMap (hName:
         let h = harnesses.${hName}; in
-        (if h.rulesMode == "directory" then
+        (if h.supports.rules then
            lib.mapAttrsToList (k: _:
              { path = "${h.rulesTarget}${k}"; origin = "workspace.agent.rules.\"${k}\" (→ ${hName})"; })
              cfg.agent.rules
@@ -770,7 +760,7 @@ let
       claimsByPath = lib.foldl'
         (acc: c: acc // { ${c.path} = (acc.${c.path} or []) ++ [ c.origin ]; })
         {}
-        (fileClaims ++ harnessClaims ++ agentClaims ++ concatClaims);
+        (fileClaims ++ harnessClaims ++ agentClaims);
 
       duplicateTargets =
         lib.filterAttrs (path: origins: builtins.length origins > 1) claimsByPath;
@@ -857,7 +847,7 @@ let
           h      = harnesses.${hName};
           fanned = if lib.elem hName agentTargets then cfg.agent.rules else {};
         in
-        if h.rulesMode != "directory" then []
+        if !h.supports.rules then []
         else lib.sort (a: b: a < b)
           (map (k: "${h.rulesTarget}${k}") (lib.attrNames (cfg.${hName}.rules // fanned)));
 
@@ -869,78 +859,50 @@ let
         effectiveMcp hName != {}
         || (hasConfigDoc hName && effectiveRulePaths hName != []);
 
-      # Concat-mode harnesses concatenate rule fragments into one file;
-      # agent fan-out does not extend to that mode yet.  Unreachable today
-      # (every extracted harness module is directory-mode) but explicit so
-      # a future concat-mode harness module fails clearly instead of
-      # deploying agent rules to the wrong shape.
-      agentConcatCheck =
+      # -----------------------------------------------------------------
+      # Unsupported-rules skips.  Harnesses without native rules support
+      # keep the option (accepted for compatibility with older
+      # configurations), but neither their own declarations nor
+      # agent-fanned rules are provisioned: each affected harness and
+      # source yields one warning the provisioning script prints at run
+      # time.  Every other asset kind provisions normally.
+      # -----------------------------------------------------------------
+      ruleSkips = lib.concatMap (hName:
         let
-          concatTargets =
-            lib.filter (hName: harnesses.${hName}.rulesMode == "concat") agentTargets;
+          h      = harnesses.${hName};
+          own    = lib.attrNames cfg.${hName}.rules;
+          fanned = lib.optionals (lib.elem hName agentTargets)
+                     (lib.attrNames cfg.agent.rules);
+          # Single-line message (Nix keeps literal newlines in "\"
+          # continuations of double-quoted strings, so the fragments are
+          # joined with + instead).
+          skipMsg = what: entries:
+            "workspace '${wsName}': ${h.title} does not support rules; "
+            + "skipping ${toString (builtins.length entries)} ${what} "
+            + "(${lib.concatStringsSep ", " entries})";
         in
-        if concatTargets != [] && cfg.agent.rules != {} then
-          throw "alice workspace '${wsName}': workspace.agent.rules cannot target \
-                 ${lib.concatStringsSep ", " (map (n: "'${n}'") concatTargets)}: their \
-                 rule fragments are concatenated, and agent fan-out for concatenated \
-                 rules is not supported yet."
-        else null;
+        lib.optionals (!h.supports.rules)
+          (lib.optional (own != [])
+             (skipMsg "rule(s) from workspace.${hName}.rules" own)
+          ++ lib.optional (fanned != [])
+             (skipMsg "agent rule(s) fanned out via workspace.harnesses" fanned))
+      ) harnessNames;
 
       # -----------------------------------------------------------------
-      # Concat fragment rendering.
-      # -----------------------------------------------------------------
-      # Strip trailing newlines so fragment separation is exactly one blank
-      # line regardless of how the user wrote the text.
-      chomp = s: if lib.hasSuffix "\n" s then chomp (lib.removeSuffix "\n" s) else s;
-
-      fragmentText = hName: key: entry:
-        if entry.text != null then chomp entry.text
-        else if entry.source == null then
-          throw "alice workspace '${wsName}': workspace.${hName}.rules.\"${key}\" \
-                sets neither text nor source."
-        else if lib.pathIsDirectory entry.source then
-          throw "alice workspace '${wsName}': workspace.${hName}.rules.\"${key}\" \
-                uses source = …, which is a directory.  Concatenated rule fragments \
-                must use text, or a source pointing at a single file."
-        else chomp (builtins.readFile entry.source);
-
-      concatEntries = lib.listToAttrs (map (target:
-        let
-          hNames = lib.filter (hName: harnesses.${hName}.rulesTarget == target)
-                    concatHarnessNames;
-          fragments = lib.concatMap (hName:
-            lib.mapAttrsToList (key: entry: {
-              marker     = "<!-- alice-workspace: workspace.${hName}.rules.\"${key}\" -->";
-              text       = fragmentText hName key entry;
-              dontIgnore = entry.dontIgnore;
-            }) cfg.${hName}.rules
-          ) hNames;
-        in
-        {
-          name  = target;
-          value = {
-            text       = lib.concatStringsSep "\n\n"
-                           (map (f: f.marker + "\n" + f.text) fragments) + "\n";
-            source     = null;
-            dontIgnore = lib.any (f: f.dontIgnore) fragments;
-          };
-        }
-      ) concatTargets);
-
-      # -----------------------------------------------------------------
-      # Directory-mode rules, skills, and MCP config files.  Namespace
-      # entries come from every harness; agent entries fan out to each
-      # selected harness's targets.
+      # Rules, skills, and MCP config files.  Namespace entries come from
+      # every harness; agent entries fan out to each selected harness's
+      # targets.  Rules entries exist only for harnesses with
+      # `supports.rules` — the rest are covered by ruleSkips above.
       # -----------------------------------------------------------------
       directoryEntries = lib.concatMap (hName:
         let h = harnesses.${hName}; in
-        lib.optionals (h.rulesMode == "directory")
+        lib.optionals h.supports.rules
           (lib.mapAttrsToList (k: v: lib.nameValuePair "${h.rulesTarget}${k}" v)
             cfg.${hName}.rules)
       ) harnessNames
       ++ lib.concatMap (hName:
         let h = harnesses.${hName}; in
-        lib.optionals (h.rulesMode == "directory")
+        lib.optionals h.supports.rules
           (lib.mapAttrsToList (k: v: lib.nameValuePair "${h.rulesTarget}${k}" v)
             cfg.agent.rules)
       ) agentTargets;
@@ -976,7 +938,6 @@ let
         cfg.file
         // builtins.listToAttrs directoryEntries
         // builtins.listToAttrs skillEntries
-        // concatEntries
         // builtins.listToAttrs mcpEntries;
 
       # -----------------------------------------------------------------
@@ -1005,7 +966,7 @@ let
       validation = {
         inherit duplicateCheck;
         agentHarnesses = agentHarnessesCheck;
-        agentConcat = agentConcatCheck;
+        inherit ruleSkips;
         mcpServers = mcpServerValidations;
       };
     };
@@ -1167,10 +1128,15 @@ let
       recordDefault = if cfg.cleanup.record then "1" else "0";
       harnessesText = lib.concatStringsSep " " (lib.unique cfg.harnesses);
 
+      # One `warn` line per skipped-rules source, spliced into the script
+      # right after `warn` is defined.  Forced via `checks` below.
+      ruleSkipWarns = lib.concatStringsSep "\n"
+        (map (w: "warn ${lib.escapeShellArg w}") assembled.validation.ruleSkips);
+
       nonNativeChecks = mkNonNativeChecks name cfg;
 
-      # Force all validation (non-native rules, duplicate targets, MCP entry
-      # shape) before building the derivation.
+      # Force all validation (non-native rules, duplicate targets, skipped
+      # rules, MCP entry shape) before building the derivation.
       checks = {
         nonNative = nonNativeChecks;
         harnesses = assembled.validation;
@@ -1277,6 +1243,10 @@ let
         if [ "$RECORD_DEFAULT" = "0" ]; then CLEAN_ACTIVE=0; fi
 
         warn() { printf 'alice: %s\n' "$*" >&2; }
+
+        # Rules for harnesses without native rules support are skipped
+        # (deprecated concatenation behavior); report each skipped source.
+        ${ruleSkipWarns}
 
         is_valid_rel() {
           local p="$1"

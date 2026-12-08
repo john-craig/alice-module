@@ -6,8 +6,8 @@
 # engine.  A harness module is called with `lib` and returns:
 #
 #   harness            layout record merged into the engine's harness table
-#                      (title, rulesMode, rulesTarget, skillsTarget,
-#                      mcpTarget, renderer key).
+#                      (title, supports, rulesMode, rulesTarget,
+#                      skillsTarget, mcpTarget, renderer key).
 #   mcpRenderer        srv -> rendered attrset for this harness's native MCP
 #                      configuration format.
 #   supportsAlwaysAllow  whether the harness accepts the alwaysAllow tool
@@ -26,6 +26,7 @@
 {
   harness = {
     title        = "Bob";
+    supports     = { rules = true; };
     rulesMode    = "directory";
     rulesTarget  = ".bob/rules/";
     skillsTarget = ".bob/skills/";
