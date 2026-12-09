@@ -242,10 +242,19 @@ pkgs.writeShellApplication {
     # references pass through verbatim.
     normalize_flake_ref() {
       local ref="$1"
+      if [[ "$ref" == -* ]]; then
+        echo "alice: invalid flake ref '$ref' (looks like a flag — quote refs containing '#', e.g. '\"$ref\"')" >&2
+        echo "       usage: alice add <flake-ref>[#module] [--target DIR]" >&2
+        exit 1
+      fi
       if [[ "$ref" =~ ^[A-Za-z][A-Za-z0-9+.-]*: ]]; then
         printf '%s' "$ref"
       else
-        printf 'path:%s' "$(realpath "$ref")"
+        if ! rp="$(realpath "$ref" 2>&1)"; then
+          echo "alice: could not resolve flake path '$ref': $rp" >&2
+          exit 1
+        fi
+        printf 'path:%s' "$rp"
       fi
     }
 
@@ -634,14 +643,14 @@ pkgs.writeShellApplication {
 
       while [ "$#" -gt 0 ]; do
         case "$1" in
-          -f|--file)         workspace_file="$2";    shift 2 ;;
-          -t|--target)       target_dir="$2";        shift 2 ;;
-          -n|--name)         ws_name="$2";           shift 2 ;;
-          -s|--system)       nix_system="$2";        shift 2 ;;
+          -f|--file)         if [ "$#" -lt 2 ]; then echo "alice add: $1 requires an argument" >&2; exit 1; fi; workspace_file="$2";    shift 2 ;;
+          -t|--target)       if [ "$#" -lt 2 ]; then echo "alice add: $1 requires an argument" >&2; exit 1; fi; target_dir="$2";        shift 2 ;;
+          -n|--name)         if [ "$#" -lt 2 ]; then echo "alice add: $1 requires an argument" >&2; exit 1; fi; ws_name="$2";           shift 2 ;;
+          -s|--system)       if [ "$#" -lt 2 ]; then echo "alice add: $1 requires an argument" >&2; exit 1; fi; nix_system="$2";        shift 2 ;;
           --native)          ws_native="1";          shift   ;;
           --no-native)       ws_native="0";          shift   ;;
-          --harness)         ws_harnesses+=("$2");   shift 2 ;;
-          --host-binaries)   host_binaries_file="$2"; shift 2 ;;
+          --harness)         if [ "$#" -lt 2 ]; then echo "alice add: $1 requires an argument" >&2; exit 1; fi; ws_harnesses+=("$2");   shift 2 ;;
+          --host-binaries)   if [ "$#" -lt 2 ]; then echo "alice add: $1 requires an argument" >&2; exit 1; fi; host_binaries_file="$2"; shift 2 ;;
           --dry-run)         dry_run=1;              shift   ;;
           --force)           force=1;                shift   ;;
           --no-clean)        no_clean=1;             shift   ;;
