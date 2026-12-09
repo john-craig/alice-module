@@ -78,7 +78,7 @@ let
   # derivation-output context).
   # ---------------------------------------------------------------------------
   buildWorkspaceExpr = pkgs.writeText "alice-build-workspace.nix" ''
-    { workspaceFile, wsName, system, wsNative, wsHarnessesJSON ? "", extraModulesFile ? null }:
+    { workspaceFile, wsName, system, wsNative, wsHarnessesJSON ? "", extraModulesFile ? null, extraConfigFile ? null }:
     let
       pkgs   = import <nixpkgs> { inherit system; };
       native = wsNative == "1";
@@ -91,7 +91,8 @@ let
         inherit harnessesOverride;
       };
       extraModules =
-        if extraModulesFile == null then [] else import extraModulesFile;
+        (if extraModulesFile == null then [] else import extraModulesFile)
+        ++ (if extraConfigFile == null then [] else [ (import extraConfigFile) ]);
     in
     (engine.mkWorkspaceConfig wsName workspaceFile { inherit extraModules; }).provision pkgs
   '';
@@ -533,6 +534,7 @@ pkgs.writeShellApplication {
       ALICE_ADD_NORMALIZED_REF="$ref"
       # shellcheck disable=SC2034
       ALICE_ADD_MODULE_NAME="$name"
+      ALICE_ADD_NAME_PATH="$name_path"
       ALICE_ADD_CANON="''${ref}#''${name}"
       ALICE_ADD_MANIFEST_EXPR="(builtins.getFlake \"''${ref_escaped}\").workspaceModules.''${name_path}"
     }
@@ -592,6 +594,45 @@ pkgs.writeShellApplication {
       echo "alice: updated ''${manifest_path}"
     }
 
+    # Auto-enable the added module: most alice workspaceModules expose
+    # options.workspace.<path>.enable (e.g. alice.mcpServers.*). We write
+    # workspace.<path>.enable = true into .alice/extra-config.nix and feed
+    # it as an extra module. If the module has no such option, the next
+    # switch will fail with a clear unknown-option error — user can delete
+    # the line from extra-config.nix.
+    alice_enable_config_append() {
+      local target="$1" ref="$2" name_path="$3" canon="$4" ref_escaped="$5"
+      local cfg="$target/.alice/extra-config.nix"
+      # Deduplicate by canon marker
+      if [ -f "$cfg" ] && grep -qF "# canon: ''${canon}" "$cfg" 2>/dev/null; then
+        return 0
+      fi
+      if [ ! -f "$cfg" ]; then
+        mkdir -p "$(dirname "$cfg")"
+        cat > "$cfg" <<ALICE_CFG_EOF
+    # Managed by \`alice add\` — auto-enable for added modules.
+    # Commit this file so teammates recover the same workspace with \`alice switch\`.
+    {
+      # canon: ''${canon}
+      workspace.''${name_path}.enable = true;
+    }
+    ALICE_CFG_EOF
+        echo "alice: created ''${cfg} (enabled ''${name_path})"
+        return 0
+      fi
+      # Append to existing: replace closing } with new entry + }
+      local tmp
+      tmp="$(mktemp)"
+      {
+        sed '$d' "$cfg"
+        printf '  # canon: %s\n' "$canon"
+        printf '  workspace.%s.enable = true;\n' "$name_path"
+        printf '}\n'
+      } > "$tmp"
+      mv "$tmp" "$cfg"
+      echo "alice: updated ''${cfg} (enabled ''${name_path})"
+    }
+
     # Shared build/provision helper used by `switch`/`clean`/`add`.
     # Expects globals: workspace_file, target_dir, ws_name, nix_system,
     # ws_native_resolved, ws_harnesses_json already populated, plus
@@ -603,6 +644,10 @@ pkgs.writeShellApplication {
       cand="$(alice_manifest_path_for "$workspace_file" "$target_dir")"
       if [ -n "$cand" ]; then
         extraModulesArg=(--arg extraModulesFile "$cand")
+      fi
+      local extraCfg="$target_dir/.alice/extra-config.nix"
+      if [ -f "$extraCfg" ]; then
+        extraModulesArg+=(--arg extraConfigFile "$extraCfg")
       fi
 
       echo "alice: building workspace '$ws_name' for $nix_system ..."
@@ -726,6 +771,7 @@ pkgs.writeShellApplication {
 
       local manifest_path="$target_dir/.alice/extra-modules.nix"
       alice_manifest_append "$manifest_path" "$ALICE_ADD_MANIFEST_EXPR" "$ALICE_ADD_CANON"
+      alice_enable_config_append "$target_dir" "$ALICE_ADD_NORMALIZED_REF" "$ALICE_ADD_NAME_PATH" "$ALICE_ADD_CANON" "$(nix_escape_string "$ALICE_ADD_NORMALIZED_REF")"
 
       if [ "$no_switch" -eq 1 ]; then
         echo "alice: --no-switch set — manifest updated, not provisioning."
