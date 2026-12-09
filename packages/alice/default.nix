@@ -436,12 +436,14 @@ pkgs.writeShellApplication {
     }
 
     # Probe the flake's workspaceModules output via `nix eval --impure`:
-    # echoes newline-separated available keys (empty if no output).
+    # echoes newline-separated dotted paths to every leaf module, fully
+    # traversing nested attrsets (e.g. "alice.mcpServers.patent-mcp-server").
     # Exits non-zero if the flake cannot be evaluated at all.
     alice_list_flake_workspace_modules() {
       local ref_escaped="$1"
+      # shellcheck disable=SC2046,SC2154
       nix eval --impure --raw --expr \
-        "let m = ((builtins.getFlake \"''${ref_escaped}\").workspaceModules or {}); in builtins.concatStringsSep \"\\n\" (builtins.attrNames m)"
+        'let m = ((builtins.getFlake "'"$ref_escaped"'").workspaceModules or {}); isLeaf = v: builtins.isFunction v || (builtins.isAttrs v && (v ? imports || v ? options || v ? config)); collect = prefix: set: builtins.concatLists (map (k: let v = builtins.getAttr k set; path = if prefix == "" then k else prefix + "." + k; in if isLeaf v then [ path ] else if builtins.isAttrs v then collect path v else []) (builtins.attrNames set)); in builtins.concatStringsSep "\n" (collect "" m)'
     }
 
     # Resolve (<flake-ref>[#<module>] string, requested module or "") into the
@@ -509,14 +511,21 @@ pkgs.writeShellApplication {
         fi
       fi
 
-      local name_escaped
-      name_escaped="$(nix_escape_string "$name")"
+      # Build dotted-path access like .workspaceModules."alice"."mcpServers"."patent-mcp-server"
+      local name_path=""
+      local part part_esc
+      IFS='.' read -ra _parts <<< "$name"
+      for part in "''${_parts[@]}"; do
+        part_esc="$(nix_escape_string "$part")"
+        name_path+="\"''${part_esc}\"."
+      done
+      name_path="''${name_path%.}"  # strip trailing dot
       # shellcheck disable=SC2034
       ALICE_ADD_NORMALIZED_REF="$ref"
       # shellcheck disable=SC2034
       ALICE_ADD_MODULE_NAME="$name"
       ALICE_ADD_CANON="''${ref}#''${name}"
-      ALICE_ADD_MANIFEST_EXPR="(builtins.getFlake \"''${ref_escaped}\").workspaceModules.\"''${name_escaped}\""
+      ALICE_ADD_MANIFEST_EXPR="(builtins.getFlake \"''${ref_escaped}\").workspaceModules.''${name_path}"
     }
 
     # Idempotent manifest append: create .alice/extra-modules.nix on first
@@ -660,19 +669,24 @@ pkgs.writeShellApplication {
         exit 1
       fi
 
-      if [ -z "$workspace_file" ]; then workspace_file=".alice/workspace.nix"; fi
       if [ -z "$target_dir" ]; then target_dir="."; fi
+      if [ -z "$workspace_file" ]; then workspace_file="$target_dir/.alice/workspace.nix"; fi
 
-      workspace_file="$(realpath "$workspace_file")"
-      if [ ! -f "$workspace_file" ]; then
-        echo "alice add: workspace file not found: $workspace_file" >&2
-        exit 1
-      fi
       if [ ! -d "$target_dir" ]; then
         echo "alice add: target directory does not exist: $target_dir" >&2
         exit 1
       fi
       target_dir="$(realpath "$target_dir")"
+
+      # Auto-init: if the workspace file doesn't exist, initialize a minimal
+      # workspace at that location so `alice add` works in a fresh directory.
+      if [ ! -f "$workspace_file" ]; then
+        echo "alice: no workspace at $workspace_file — initializing"
+        mkdir -p "$(dirname "$workspace_file")"
+        printf '%s\n' '{ pkgs, ... }: { workspaces."my-workspace" = {}; }' > "$workspace_file"
+        mkdir -p "$target_dir/.alice"
+      fi
+      workspace_file="$(realpath "$workspace_file")"
 
       # Validate target workspace and resolve its name before mutating anything.
       if [ -z "$ws_name" ]; then

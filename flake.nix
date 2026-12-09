@@ -2570,7 +2570,7 @@ PYEOF
                 if [[ "$*" == *'builtins.getFlake'* ]]; then
                   if [ -n "''${NIX_ADD_FAIL:-}" ]; then exit 1; fi
                   # workspaceModules probe: emit newline-separated keys
-                  if [ -n "''${NIX_ADD_NAMES:-}" ]; then
+                  if [ -n "''${NIX_ADD_NAMES+set}" ]; then
                     printf '%s\n' "$NIX_ADD_NAMES"
                     exit 0
                   fi
