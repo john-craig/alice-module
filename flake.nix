@@ -697,12 +697,19 @@
             workspace.file."keep.txt" = "keep\n";
           '';
 
-          cleanupAdoptA = mkCleanupWs "cleanup-adopt-a.nix" "cleanup-adopt-a" ''
-            workspace.file."adopted.txt" = "from alice\n";
-            workspace.file."created.txt" = "created by alice\n";
+          cleanupEmptyB = mkCleanupWs "cleanup-empty-b.nix" "cleanup-empty-b" "";
+
+          # Non-native pair for the cleanup-exemption check: copied
+          # assets cannot be recognized as alice-owned, so switching
+          # from A to B must leave copy.txt in place with a warning.
+          cleanupNonNativeA = mkCleanupWs "cleanup-nonnative-a.nix" "cleanup-nonnative-a" ''
+            workspace.native = false;
+            workspace.file."copy.txt" = "copied\n";
           '';
 
-          cleanupEmptyB = mkCleanupWs "cleanup-empty-b.nix" "cleanup-empty-b" "";
+          cleanupNonNativeB = mkCleanupWs "cleanup-nonnative-b.nix" "cleanup-nonnative-b" ''
+            workspace.native = false;
+          '';
 
           # Migration shape for the deprecated rules concatenation: A
           # provisions an alice-recorded AGENTS.md as a plain file entry
@@ -742,21 +749,24 @@
 
           cleanupCheckInputs = [
             cleanupFull cleanupReduced cleanupDisabled cleanupNoRecord
-            cleanupAdoptA cleanupEmptyB concatOrphanA concatOrphanB
+            cleanupEmptyB concatOrphanA concatOrphanB
+            cleanupNonNativeA cleanupNonNativeB
             pkgs.gnugrep pkgs.gawk pkgs.coreutils
           ];
-
-          # Checks that exercise the ignore file against a real git
-          # repository need git and a hermetic config environment.
-          ignoreCheckInputs = cleanupCheckInputs ++ [ pkgs.git ];
 
           # Mocked nix-store for the GC-root checks: implements the
           # `--add-root <path> -r <out>` shape the engine invokes by
           # creating or re-pointing the symlink like the real one, and
           # records its argv to $NIX_STORE_MOCK_LOG so checks can assert
-          # the exact registration arguments.
+          # the exact registration arguments.  Only registration calls
+          # are logged; the engine's --print-store-dir probe is answered
+          # silently so call counts stay meaningful.
           mockNixStore = pkgs.writeShellScriptBin "nix-store" ''
             set -euo pipefail
+            if [ "''${1:-}" = "--print-store-dir" ]; then
+              printf '/nix/store\n'
+              exit 0
+            fi
             echo "$@" >> "''${NIX_STORE_MOCK_LOG:?NIX_STORE_MOCK_LOG not set}"
             add_root=""
             realise=""
@@ -1992,27 +2002,32 @@ PYEOF
             set -euo pipefail
             target=$(mktemp -d)
             workspace-cleanup-full "$target" > /dev/null
-            test -f "$target/drop.txt"
-            test -f "$target/.bob/rules/drop.md"
-            test -f "$target/.bob/skills/old-skill/SKILL.md"
-            test -f "$target/.bob/mcp.json"
+            # Native deployment: every file asset is a store symlink.
+            test -L "$target/drop.txt"
+            test -L "$target/.bob/rules/drop.md"
+            test -L "$target/.bob/skills/old-skill/SKILL.md"
+            test -L "$target/.bob/mcp.json"
+            case "$(readlink "$target/drop.txt")" in /nix/store/*) ;; *) echo "FAIL: drop.txt not a store symlink"; exit 1 ;; esac
             test -L "$target/.local/bin/rg"
             # Agent-namespace assets deploy through the same machinery.
-            test -f "$target/.bob/rules/agent-rule.md"
-            test -f "$target/.bob/skills/agent-skill/SKILL.md"
-            grep -qxF '.bob/skills/agent-skill/SKILL.md' "$target/.alice/.gitignore"
-            # The rules-triggered OpenCode config participates in lock and
-            # ignore like every other provisioned file.
-            test -f "$target/.opencode/rule/drop-oc.md"
-            test -f "$target/.opencode/opencode.json"
-            grep -qxF '.opencode/opencode.json' "$target/.alice/.gitignore"
-            workspace-cleanup-reduced "$target" > /dev/null
-            test -f "$target/keep.txt"
-            test -f "$target/.bob/rules/keep.md"
+            test -L "$target/.bob/rules/agent-rule.md"
+            test -L "$target/.bob/skills/agent-skill/SKILL.md"
+            # The rules-triggered OpenCode config is provisioned like
+            # every other file.
+            test -L "$target/.opencode/rule/drop-oc.md"
+            test -L "$target/.opencode/opencode.json"
+            # No recorded state anywhere in the target.
+            test ! -e "$target/.alice"
+            # The switch removes the dropped assets and reports the
+            # removals from the previous deployment.
+            log="$(workspace-cleanup-reduced "$target" 2>&1)"
+            printf '%s' "$log" | grep -q 'asset(s) from a previous deployment'
+            test -L "$target/keep.txt"
+            test -L "$target/.bob/rules/keep.md"
             # Kept opencode rule survives; the config is regenerated for it
             # (still rules-triggered) and the dropped rule is gone.
-            test -f "$target/.opencode/rule/keep-oc.md"
-            test -f "$target/.opencode/opencode.json"
+            test -L "$target/.opencode/rule/keep-oc.md"
+            test -L "$target/.opencode/opencode.json"
             grep -q '"instructions":\[.*"\.opencode/rule/keep-oc\.md"' "$target/.opencode/opencode.json"
             test ! -e "$target/drop.txt"
             test ! -e "$target/.bob/rules/drop.md"
@@ -2021,12 +2036,10 @@ PYEOF
             test ! -e "$target/.bob/mcp.json"
             test ! -e "$target/.local/bin/rg"
             test ! -e "$target/.opencode/rule/drop-oc.md"
-            # Agent-namespace assets are removed and de-ignored when no
-            # longer declared.
+            # Agent-namespace assets are removed when no longer declared.
             test ! -e "$target/.bob/rules/agent-rule.md"
             test ! -e "$target/.bob/skills/agent-skill"
-            ! grep -qxF '.bob/skills/agent-skill/SKILL.md' "$target/.alice/.gitignore"
-            test "$(awk -F'\t' '$1=="workspace"{print $2}' "$target/.alice/workspace.lock")" = "cleanup-reduced"
+            # The switch reports the removals from the previous deployment.
             echo "PASS: cleanup-removes-orphans verified"
             touch $out
           '';
@@ -2047,18 +2060,23 @@ PYEOF
             set -euo pipefail
             target=$(mktemp -d)
             workspace-concat-orphan-a "$target" > /dev/null
-            test -f "$target/AGENTS.md"
-            test -f "$target/.codex/skills/s/SKILL.md"
+            test -L "$target/AGENTS.md"
+            test -L "$target/.codex/skills/s/SKILL.md"
             workspace-concat-orphan-b "$target" > /dev/null
             test ! -e "$target/AGENTS.md"
-            test -f "$target/.codex/skills/s/SKILL.md"
-            test "$(awk -F'\t' '$1=="workspace"{print $2}' "$target/.alice/workspace.lock")" = "concat-orphan-b"
+            test -L "$target/.codex/skills/s/SKILL.md"
+            test ! -e "$target/.alice"
             echo "PASS: concat-orphan-removed verified"
             touch $out
           '';
 
           # ------------------------------------------------------------------
           # cleanup-preserves-modified
+          #
+          # A user artifact over an alice-deployed path is never removed
+          # by cleanup — even with --force — and a user artifact at a
+          # desired path is preserved with a warning unless --force
+          # explicitly takes the path over.
           # ------------------------------------------------------------------
           cleanup-preserves-modified = pkgs.runCommand "cleanup-preserves-modified" {
             nativeBuildInputs = cleanupCheckInputs;
@@ -2066,38 +2084,68 @@ PYEOF
             set -euo pipefail
             target=$(mktemp -d)
             workspace-cleanup-full "$target" > /dev/null
-            printf 'user change\n' >> "$target/drop.txt"
+            # User replaces a deployed symlink with a real file; the
+            # asset is dropped from the configuration afterwards.
+            rm "$target/drop.txt"
+            printf 'user change\n' > "$target/drop.txt"
             log="$(workspace-cleanup-reduced "$target" 2>&1)"
             test -f "$target/drop.txt"
-            printf '%s' "$log" | grep -q 'preserved modified orphan: drop.txt'
-            grep -qxF 'drop.txt' "$target/.alice/.gitignore"
+            # Cleanup cannot attribute foreign artifacts and never
+            # removes them — --force included.
+            workspace-cleanup-reduced --force --clean-only "$target" > /dev/null
+            test -f "$target/drop.txt"
+            # A user artifact at a desired path is preserved with a
+            # warning and the asset is skipped...
+            rm "$target/keep.txt"
+            printf 'mine now\n' > "$target/keep.txt"
+            log="$(workspace-cleanup-reduced "$target" 2>&1)"
+            test -f "$target/keep.txt"
+            printf '%s' "$log" | grep -q 'preserved non-alice artifact at desired path: keep.txt'
+            # ...until --force takes the path over.
             workspace-cleanup-reduced --force "$target" > /dev/null
-            test ! -e "$target/drop.txt"
-            ! grep -qxF 'drop.txt' "$target/.alice/.gitignore"
+            test -L "$target/keep.txt"
             echo "PASS: cleanup-preserves-modified verified"
             touch $out
           '';
 
           # ------------------------------------------------------------------
-          # cleanup-baseline-adoption
+          # cleanup-foreign-artifacts
+          #
+          # Scan-based cleanup only ever claims symlinks resolving into
+          # the Nix store.  User files, relative symlinks, Nix
+          # build-output links (`result` / `result-*`), and anything
+          # under .git/ or .alice/ are never alice-owned and never
+          # removed — regardless of --force.
           # ------------------------------------------------------------------
-          cleanup-baseline-adoption = pkgs.runCommand "cleanup-baseline-adoption" {
+          cleanup-foreign-artifacts = pkgs.runCommand "cleanup-foreign-artifacts" {
             nativeBuildInputs = cleanupCheckInputs;
           } ''
             set -euo pipefail
             target=$(mktemp -d)
-            printf 'user owned\n' > "$target/adopted.txt"
-            log="$(workspace-cleanup-adopt-a "$target" 2>&1)"
-            printf '%s' "$log" | grep -q 'recording baseline'
-            test "$(awk -F'\t' '$1=="file" && $2=="adopted.txt"{print $4}' "$target/.alice/workspace.lock")" = "A"
-            test "$(awk -F'\t' '$1=="file" && $2=="created.txt"{print $4}' "$target/.alice/workspace.lock")" = "-"
-            log2="$(workspace-cleanup-empty-b "$target" 2>&1)"
-            test -f "$target/adopted.txt"
-            test ! -e "$target/created.txt"
-            printf '%s' "$log2" | grep -q 'preserved adopted orphan: adopted.txt'
+            workspace-cleanup-full "$target" > /dev/null
+            mkdir -p "$target/.bob/rules" "$target/.git" "$target/.alice"
+            printf 'hand written\n' > "$target/.bob/rules/hand.md"
+            printf 'user notes\n' > "$target/.alice/notes.txt"
+            ln -s ../keep.txt "$target/.bob/rules/relative-link.md"
+            ln -s /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-fake "$target/result"
+            ln -s /nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-fake "$target/result-2"
+            ln -s /nix/store/cccccccccccccccccccccccccccccccc-fake "$target/.git/store-link"
+            workspace-cleanup-reduced "$target" > /dev/null
+            test -f "$target/.bob/rules/hand.md"
+            test -f "$target/.alice/notes.txt"
+            test -L "$target/.bob/rules/relative-link.md"
+            test -L "$target/result"
+            test -L "$target/result-2"
+            test -L "$target/.git/store-link"
+            # Alice's own deployed assets from the full set are gone.
+            test ! -e "$target/drop.txt"
+            test ! -e "$target/.bob/mcp.json"
+            # --force changes nothing about foreign artifacts.
             workspace-cleanup-empty-b --force "$target" > /dev/null
-            test ! -e "$target/adopted.txt"
-            echo "PASS: cleanup-baseline-adoption verified"
+            test -f "$target/.bob/rules/hand.md"
+            test -L "$target/result"
+            test -L "$target/.git/store-link"
+            echo "PASS: cleanup-foreign-artifacts verified"
             touch $out
           '';
 
@@ -2110,22 +2158,25 @@ PYEOF
             set -euo pipefail
             target=$(mktemp -d)
             workspace-cleanup-full "$target" > /dev/null
-            before="$(cat "$target/.alice/workspace.lock")"
-            ig_before="$(cat "$target/.alice/.gitignore")"
-            test ! -e "$target/.gitignore"
+            before="$(find "$target" | LC_ALL=C sort)"
             log="$(workspace-cleanup-reduced --dry-run "$target" 2>&1)"
             printf '%s' "$log" | grep -q 'would remove drop.txt'
-            printf '%s' "$log" | grep -q 'would update .alice/.gitignore'
-            test -f "$target/drop.txt"
-            test "$(cat "$target/.alice/workspace.lock")" = "$before"
-            test "$(cat "$target/.alice/.gitignore")" = "$ig_before"
-            test ! -e "$target/.gitignore"
+            printf '%s' "$log" | grep -q 'would remove .bob/mcp.json'
+            printf '%s' "$log" | grep -q 'would prune directory .bob/skills/old-skill'
+            test -L "$target/drop.txt"
+            test -L "$target/.bob/mcp.json"
+            test "$(find "$target" | LC_ALL=C sort)" = "$before"
             echo "PASS: cleanup-dry-run verified"
             touch $out
           '';
 
           # ------------------------------------------------------------------
           # cleanup-opt-outs
+          #
+          # --no-clean and workspace.cleanup.enable = false keep orphans
+          # while still provisioning; the deprecated
+          # workspace.cleanup.record = false is a documented no-op that
+          # warns and proceeds with the default behavior.
           # ------------------------------------------------------------------
           cleanup-opt-outs = pkgs.runCommand "cleanup-opt-outs" {
             nativeBuildInputs = cleanupCheckInputs;
@@ -2134,59 +2185,87 @@ PYEOF
             target=$(mktemp -d)
             workspace-cleanup-full "$target" > /dev/null
             workspace-cleanup-reduced --no-clean "$target" > /dev/null
-            test -f "$target/drop.txt"
-            grep -qxF 'drop.txt' "$target/.alice/.gitignore"
-            test "$(awk -F'\t' '$1=="workspace"{print $2}' "$target/.alice/workspace.lock")" = "cleanup-reduced"
+            test -L "$target/drop.txt"
+            test -L "$target/.bob/rules/keep.md"
 
             target2=$(mktemp -d)
             workspace-cleanup-full "$target2" > /dev/null
-            workspace-cleanup-disabled "$target2" > /dev/null
-            test -f "$target2/drop.txt"
-            grep -qxF 'drop.txt' "$target2/.alice/.gitignore"
-            test "$(awk -F'\t' '$1=="workspace"{print $2}' "$target2/.alice/workspace.lock")" = "cleanup-disabled"
+            log="$(workspace-cleanup-disabled "$target2" 2>&1)"
+            test -L "$target2/drop.txt"
+            printf '%s' "$log" | grep -q 'cleanup disabled'
 
             target3=$(mktemp -d)
             workspace-cleanup-full "$target3" > /dev/null
             log="$(workspace-cleanup-norecord "$target3" 2>&1)"
-            test -f "$target3/drop.txt"
-            test ! -e "$target3/.alice/workspace.lock"
-            test -f "$target3/.alice/.gitignore"
-            grep -qxF 'drop.txt' "$target3/.alice/.gitignore"
-            ! grep -qxF '.alice/workspace.lock' "$target3/.alice/.gitignore"
-            printf '%s' "$log" | grep -q 'recording disabled'
+            # record = false no longer disables anything: cleanup runs.
+            test ! -e "$target3/drop.txt"
+            printf '%s' "$log" | grep -q 'workspace.cleanup.record is deprecated'
             echo "PASS: cleanup-opt-outs verified"
             touch $out
           '';
 
           # ------------------------------------------------------------------
-          # cleanup-unmanaged-and-gitignore
+          # cleanup-nonnative-exempt
+          #
+          # Non-native deployments write copied files that the scan
+          # cannot recognize as alice-owned: orphans are left in place
+          # with an explanatory note.
           # ------------------------------------------------------------------
-          cleanup-unmanaged-and-gitignore = pkgs.runCommand "cleanup-unmanaged-and-gitignore" {
+          cleanup-nonnative-exempt = pkgs.runCommand "cleanup-nonnative-exempt" {
             nativeBuildInputs = cleanupCheckInputs;
           } ''
             set -euo pipefail
             target=$(mktemp -d)
+            workspace-cleanup-nonnative-a "$target" > /dev/null
+            # Non-native text entries are copied regular files.
+            test -f "$target/copy.txt"
+            test ! -L "$target/copy.txt"
+            log="$(workspace-cleanup-nonnative-b "$target" 2>&1)"
+            test -f "$target/copy.txt"
+            printf '%s' "$log" | grep -q 'non-native deployment'
+            echo "PASS: cleanup-nonnative-exempt verified"
+            touch $out
+          '';
+
+          # ------------------------------------------------------------------
+          # cleanup-unmanaged
+          #
+          # User content inside harness directories survives cleanup,
+          # and alice never touches git state: no ignore files are
+          # created, the root .gitignore and repository configuration
+          # are left exactly as they were.
+          # ------------------------------------------------------------------
+          cleanup-unmanaged = pkgs.runCommand "cleanup-unmanaged" {
+            nativeBuildInputs = cleanupCheckInputs ++ [ pkgs.git ];
+          } ''
+            set -euo pipefail
+            export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+            target=$(mktemp -d)
+            git -C "$target" -c init.defaultBranch=main init -q
             workspace-cleanup-full "$target" > /dev/null
             mkdir -p "$target/.bob/rules"
             printf 'hand written\n' > "$target/.bob/rules/hand.md"
-            printf 'hand written\n' > "$target/.bob/skills/old-skill/user.md"
             printf 'user-ignore-line\n' > "$target/.gitignore"
             root_before="$(cat "$target/.gitignore")"
             workspace-cleanup-reduced "$target" > /dev/null
             test -f "$target/.bob/rules/hand.md"
-            test -f "$target/.bob/skills/old-skill/user.md"
             test ! -e "$target/.bob/skills/old-skill/SKILL.md"
             test "$(cat "$target/.gitignore")" = "$root_before"
-            grep -qxF 'keep.txt' "$target/.alice/.gitignore"
-            grep -qxF '.bob/rules/keep.md' "$target/.alice/.gitignore"
-            ! grep -qxF 'drop.txt' "$target/.alice/.gitignore"
-            ! grep -qxF '.bob/rules/drop.md' "$target/.alice/.gitignore"
-            echo "PASS: cleanup-unmanaged-and-gitignore verified"
+            test ! -e "$target/.alice/.gitignore"
+            if git -C "$target" config core.excludesFile > /dev/null 2>&1; then
+              echo "FAIL: alice must not touch core.excludesFile"
+              exit 1
+            fi
+            echo "PASS: cleanup-unmanaged verified"
             touch $out
           '';
 
           # ------------------------------------------------------------------
           # cleanup-symlinks
+          #
+          # Package links under .local/bin are alice-owned store
+          # symlinks: they are removed with the package, while a user's
+          # relative symlink next to them survives.
           # ------------------------------------------------------------------
           cleanup-symlinks = pkgs.runCommand "cleanup-symlinks" {
             nativeBuildInputs = cleanupCheckInputs;
@@ -2198,42 +2277,64 @@ PYEOF
             workspace-cleanup-reduced "$target" > /dev/null
             test ! -e "$target/.local/bin/rg"
             test -L "$target/.local/bin/usertool"
-            ! grep -qxF '.local/bin/rg' "$target/.alice/.gitignore"
+            test ! -e "$target/.alice"
             echo "PASS: cleanup-symlinks verified"
             touch $out
           '';
 
           # ------------------------------------------------------------------
-          # cleanup-lock-self-ignore
+          # cleanup-relics-removed
+          #
+          # State relics from older alice versions — the workspace lock,
+          # the dedicated ignore file, the per-target GC root, and their
+          # staging leftovers — are removed on the next run with a
+          # report, while user files under .alice/ survive.  Dry-run
+          # reports the removals without performing them.
           # ------------------------------------------------------------------
-          cleanup-lock-self-ignore = pkgs.runCommand "cleanup-lock-self-ignore" {
+          cleanup-relics-removed = pkgs.runCommand "cleanup-relics-removed" {
             nativeBuildInputs = cleanupCheckInputs;
           } ''
             set -euo pipefail
             target=$(mktemp -d)
-            workspace-cleanup-full "$target" > /dev/null
+            mkdir -p "$target/.alice"
+            printf 'alice-workspace-lock\t1\n' > "$target/.alice/workspace.lock"
+            printf 'keep.txt\n' > "$target/.alice/.gitignore"
+            ln -s /nix/store/dddddddddddddddddddddddddddddddddd-old "$target/.alice/gcroot"
+            printf 'stale\n' > "$target/.alice/workspace.lock.staging.abc123"
+            printf 'stale\n' > "$target/.alice/gitignore.xyz987"
+            printf 'user state\n' > "$target/.alice/workspace.nix"
+            log="$(workspace-cleanup-full --dry-run "$target" 2>&1)"
+            printf '%s' "$log" | grep -q 'would remove legacy relic: .alice/workspace.lock'
+            printf '%s' "$log" | grep -q 'would remove legacy relic: .alice/.gitignore'
+            printf '%s' "$log" | grep -q 'would remove legacy relic: .alice/gcroot'
             test -f "$target/.alice/workspace.lock"
-            grep -q 'alice-workspace-lock' "$target/.alice/workspace.lock"
-            grep -qxF '.alice/workspace.lock' "$target/.alice/.gitignore"
-            grep -qxF '.alice/.gitignore' "$target/.alice/.gitignore"
-            test ! -e "$target/.gitignore"
-            echo "PASS: cleanup-lock-self-ignore verified"
+            log="$(workspace-cleanup-full "$target" 2>&1)"
+            printf '%s' "$log" | grep -q 'removed legacy relic: .alice/workspace.lock'
+            printf '%s' "$log" | grep -q 'removed legacy relic: .alice/.gitignore'
+            printf '%s' "$log" | grep -q 'removed legacy relic: .alice/gcroot'
+            test ! -e "$target/.alice/workspace.lock"
+            test ! -e "$target/.alice/.gitignore"
+            test ! -e "$target/.alice/gcroot"
+            test ! -e "$target/.alice/workspace.lock.staging.abc123"
+            test ! -e "$target/.alice/gitignore.xyz987"
+            test -f "$target/.alice/workspace.nix"
+            echo "PASS: cleanup-relics-removed verified"
             touch $out
           '';
 
           # ------------------------------------------------------------------
-          # cleanup-lock-determinism
+          # deployment-determinism
           #
-          # The lock is pure state of the target directory: provisioning the
+          # The deployed tree is pure derived state: provisioning the
           # same configuration twice — and through both public APIs
           # (mkWorkspaceConfig .provision and the legacy mkWorkspace) —
-          # produces byte-identical trees, .alice/workspace.lock included.
+          # produces byte-identical trees, symlink targets included.
           # ------------------------------------------------------------------
-          cleanup-lock-determinism =
+          deployment-determinism =
             let
               provDrv = self.packages.${system}.workspace-sample-workspace;
               legacyDrv = mkEngine {} "sample-workspace" ./examples/sample-workspace/default.nix;
-            in pkgs.runCommand "cleanup-lock-determinism" {
+            in pkgs.runCommand "deployment-determinism" {
               nativeBuildInputs = [ pkgs.diffutils ];
             } ''
               set -euo pipefail
@@ -2243,202 +2344,24 @@ PYEOF
               "${provDrv}/bin/workspace-sample-workspace" "$t1" > /dev/null
               "${provDrv}/bin/workspace-sample-workspace" "$t2" > /dev/null
               "${legacyDrv}/bin/workspace-sample-workspace" "$t3" > /dev/null
-              test -f "$t1/.alice/workspace.lock"
+              test -L "$t1/README.md"
               diff -r "$t1" "$t2" > /dev/null
               diff -r "$t1" "$t3" > /dev/null
-              echo "PASS: cleanup-lock-determinism verified"
+              echo "PASS: deployment-determinism verified"
               touch $out
             '';
-
-          # ------------------------------------------------------------------
-          # ignore-file-provisions
-          #
-          # Provisioning into a real git repository: the root .gitignore is
-          # never created, core.excludesFile points at the relative
-          # .alice/.gitignore, and every line is honored by check-ignore —
-          # from the repository root and from a nested subdirectory (which
-          # pins git's top-level-relative resolution of a relative
-          # excludesFile).
-          # ------------------------------------------------------------------
-          ignore-file-provisions = pkgs.runCommand "ignore-file-provisions" {
-            nativeBuildInputs = ignoreCheckInputs;
-          } ''
-            set -euo pipefail
-            export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-            target=$(mktemp -d)
-            git -C "$target" -c init.defaultBranch=main init -q
-            workspace-cleanup-full "$target" > /dev/null
-            test ! -e "$target/.gitignore"
-            test "$(git -C "$target" config core.excludesFile)" = ".alice/.gitignore"
-            grep -qxF '.alice/.gitignore' "$target/.alice/.gitignore"
-            grep -qxF '.alice/workspace.lock' "$target/.alice/.gitignore"
-            grep -qxF 'keep.txt' "$target/.alice/.gitignore"
-            grep -qxF '.bob/mcp.json' "$target/.alice/.gitignore"
-            grep -qxF '.local/bin/rg' "$target/.alice/.gitignore"
-            git -C "$target" check-ignore -q keep.txt
-            git -C "$target" check-ignore -q .bob/rules/keep.md
-            git -C "$target" check-ignore -q .local/bin/rg
-            git -C "$target" check-ignore -q .alice/workspace.lock
-            ( cd "$target/.bob" \
-              && git check-ignore -q "$target/keep.txt" \
-              && git check-ignore -q "$target/.local/bin/rg" )
-            echo "PASS: ignore-file-provisions verified"
-            touch $out
-          '';
-
-          # ------------------------------------------------------------------
-          # ignore-file-migration
-          #
-          # A legacy deployment (ignore lines in the root .gitignore,
-          # recorded by the lock) migrates on the next run: exactly the
-          # recorded lines plus the lock self-ignore line leave the root
-          # file, user lines and the file itself survive, the dedicated
-          # file and repository configuration take over, and a second run
-          # is a no-op.
-          # ------------------------------------------------------------------
-          ignore-file-migration = pkgs.runCommand "ignore-file-migration" {
-            nativeBuildInputs = ignoreCheckInputs;
-          } ''
-            set -euo pipefail
-            export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-            target=$(mktemp -d)
-            git -C "$target" -c init.defaultBranch=main init -q
-            workspace-cleanup-full "$target" > /dev/null
-            rm "$target/.alice/.gitignore"
-            git -C "$target" config --unset core.excludesFile
-            {
-              printf '%s\n' 'user-line'
-              printf '%s\n' '.alice/workspace.lock'
-              awk -F'\t' '$1=="gitignore"{print $2}' "$target/.alice/workspace.lock"
-            } > "$target/.gitignore"
-            log="$(workspace-cleanup-reduced "$target" 2>&1)"
-            printf '%s' "$log" | grep -q 'removed .gitignore line: drop.txt'
-            printf '%s' "$log" | grep -q 'removed .gitignore line: .alice/workspace.lock'
-            test "$(cat "$target/.gitignore")" = 'user-line'
-            test -f "$target/.alice/.gitignore"
-            grep -qxF 'keep.txt' "$target/.alice/.gitignore"
-            ! grep -qxF 'drop.txt' "$target/.alice/.gitignore"
-            test "$(git -C "$target" config core.excludesFile)" = ".alice/.gitignore"
-            git -C "$target" check-ignore -q keep.txt
-            workspace-cleanup-reduced "$target" > /dev/null
-            test "$(cat "$target/.gitignore")" = 'user-line'
-            echo "PASS: ignore-file-migration verified"
-            touch $out
-          '';
-
-          # ------------------------------------------------------------------
-          # ignore-file-non-repo
-          #
-          # A target outside any git repository still gets the maintained
-          # ignore file; the repository configuration is skipped with an
-          # informational note and the run succeeds.
-          # ------------------------------------------------------------------
-          ignore-file-non-repo = pkgs.runCommand "ignore-file-non-repo" {
-            nativeBuildInputs = ignoreCheckInputs;
-          } ''
-            set -euo pipefail
-            export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-            target=$(mktemp -d)
-            log="$(workspace-cleanup-full "$target" 2>&1)"
-            printf '%s' "$log" | grep -q 'not inside a git repository'
-            test -f "$target/.alice/.gitignore"
-            grep -qxF 'keep.txt' "$target/.alice/.gitignore"
-            grep -qxF '.alice/.gitignore' "$target/.alice/.gitignore"
-            test ! -e "$target/.gitignore"
-            echo "PASS: ignore-file-non-repo verified"
-            touch $out
-          '';
-
-          # ------------------------------------------------------------------
-          # ignore-file-symlinks
-          #
-          # Package symlinks under .local/bin are alice-created assets and
-          # are ignored: their lines exist while deployed and disappear
-          # with the link.
-          # ------------------------------------------------------------------
-          ignore-file-symlinks = pkgs.runCommand "ignore-file-symlinks" {
-            nativeBuildInputs = ignoreCheckInputs;
-          } ''
-            set -euo pipefail
-            export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-            target=$(mktemp -d)
-            git -C "$target" -c init.defaultBranch=main init -q
-            workspace-cleanup-full "$target" > /dev/null
-            test -L "$target/.local/bin/rg"
-            grep -qxF '.local/bin/rg' "$target/.alice/.gitignore"
-            git -C "$target" check-ignore -q .local/bin/rg
-            workspace-cleanup-reduced "$target" > /dev/null
-            test ! -e "$target/.local/bin/rg"
-            ! grep -qxF '.local/bin/rg' "$target/.alice/.gitignore"
-            echo "PASS: ignore-file-symlinks verified"
-            touch $out
-          '';
-
-          # ------------------------------------------------------------------
-          # ignore-file-determinism
-          #
-          # The ignore file is pure derived state: identical across target
-          # directories, and --dry-run reports the rewrite and the
-          # repository configuration without performing either — on a
-          # fresh target and against a legacy root-.gitignore deployment.
-          # ------------------------------------------------------------------
-          ignore-file-determinism = pkgs.runCommand "ignore-file-determinism" {
-            nativeBuildInputs = ignoreCheckInputs ++ [ pkgs.diffutils ];
-          } ''
-            set -euo pipefail
-            export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-            t1=$(mktemp -d)
-            t2=$(mktemp -d)
-            git -C "$t1" -c init.defaultBranch=main init -q
-            git -C "$t2" -c init.defaultBranch=main init -q
-            workspace-cleanup-full "$t1" > /dev/null
-            workspace-cleanup-full "$t2" > /dev/null
-            cmp "$t1/.alice/.gitignore" "$t2/.alice/.gitignore"
-            t3=$(mktemp -d)
-            git -C "$t3" -c init.defaultBranch=main init -q
-            log="$(workspace-cleanup-full --dry-run "$t3" 2>&1)"
-            printf '%s' "$log" | grep -q 'would update .alice/.gitignore'
-            printf '%s' "$log" | grep -q 'would set core.excludesFile'
-            test ! -e "$t3/.alice"
-            if git -C "$t3" config core.excludesFile > /dev/null 2>&1; then
-              echo "FAIL: dry-run modified repository configuration"
-              exit 1
-            fi
-            test ! -e "$t3/.gitignore"
-            t4=$(mktemp -d)
-            git -C "$t4" -c init.defaultBranch=main init -q
-            workspace-cleanup-full "$t4" > /dev/null
-            rm "$t4/.alice/.gitignore"
-            git -C "$t4" config --unset core.excludesFile
-            {
-              printf '%s\n' 'user-line'
-              printf '%s\n' '.alice/workspace.lock'
-              awk -F'\t' '$1=="gitignore"{print $2}' "$t4/.alice/workspace.lock"
-            } > "$t4/.gitignore"
-            root_before="$(cat "$t4/.gitignore")"
-            log="$(workspace-cleanup-reduced --dry-run "$t4" 2>&1)"
-            printf '%s' "$log" | grep -q 'would remove .gitignore line: drop.txt'
-            printf '%s' "$log" | grep -q 'would update .alice/.gitignore'
-            printf '%s' "$log" | grep -q 'would set core.excludesFile'
-            test "$(cat "$t4/.gitignore")" = "$root_before"
-            test ! -e "$t4/.alice/.gitignore"
-            if git -C "$t4" config core.excludesFile > /dev/null 2>&1; then
-              echo "FAIL: dry-run modified repository configuration"
-              exit 1
-            fi
-            echo "PASS: ignore-file-determinism verified"
-            touch $out
-          '';
 
           # ------------------------------------------------------------------
           # gcroot-registers
           #
           # A run with a mock nix-store on PATH registers an indirect GC
-          # root: the symlink at .alice/gcroot points at the invoked
-          # script's own store output, the mock saw exactly the
+          # root in the one global alice-owned profile directory: the
+          # entry holds a gcroot symlink pointing at the invoked
+          # script's own store output plus a target sidecar naming the
+          # provisioned directory, the mock saw exactly the
           # --add-root/-r arguments for it, the run reported the
-          # registration, the lock records no gcroot entry, and the
-          # ignore file carries the self line.
+          # registration, and the target directory itself carries no
+          # GC state at all.
           # ------------------------------------------------------------------
           gcroot-registers = pkgs.runCommand "gcroot-registers" {
             nativeBuildInputs = gcrootCheckInputs;
@@ -2446,16 +2369,24 @@ PYEOF
             set -euo pipefail
             mock_log=$(mktemp)
             export NIX_STORE_MOCK_LOG="$mock_log"
+            state=$(mktemp -d)
+            export XDG_STATE_HOME="$state"
             target=$(mktemp -d)
             log="$(workspace-cleanup-full "$target" 2>&1)"
-            printf '%s' "$log" | grep -q 'registered .alice/gcroot'
             script_out="$(dirname "$(dirname "$(readlink -f "$(command -v workspace-cleanup-full)")")")"
-            test -L "$target/.alice/gcroot"
-            test "$(readlink "$target/.alice/gcroot")" = "$script_out"
-            grep -q -- "--add-root $target/.alice/gcroot" "$mock_log"
+            printf '%s' "$log" | grep -q 'registered GC root profile entry'
+            profile="$state/alice/gcroots"
+            test -d "$profile"
+            entries=$(find "$profile" -mindepth 1 -maxdepth 1 -type d | wc -l)
+            test "$entries" = 1
+            entry=$(find "$profile" -mindepth 1 -maxdepth 1 -type d)
+            test -L "$entry/gcroot"
+            test "$(readlink "$entry/gcroot")" = "$script_out"
+            test "$(cat "$entry/target")" = "$target"
+            grep -q -- "--add-root $entry/gcroot" "$mock_log"
             grep -q -- "-r $script_out" "$mock_log"
-            ! grep -q gcroot "$target/.alice/workspace.lock"
-            grep -qxF '.alice/gcroot' "$target/.alice/.gitignore"
+            # No GC state of any kind inside the target.
+            test ! -e "$target/.alice"
             echo "PASS: gcroot-registers verified"
             touch $out
           '';
@@ -2466,20 +2397,19 @@ PYEOF
           # Without any nix-store reachable (no mock on PATH, and no
           # system fallback visible inside the build sandbox),
           # provisioning still succeeds end to end, reports the
-          # informational note, creates no root, and omits the ignore
-          # self line.
+          # informational note, and leaves the global profile empty.
           # ------------------------------------------------------------------
           gcroot-graceful-skip = pkgs.runCommand "gcroot-graceful-skip" {
             nativeBuildInputs = cleanupCheckInputs;
           } ''
             set -euo pipefail
+            state=$(mktemp -d)
+            export XDG_STATE_HOME="$state"
             target=$(mktemp -d)
             log="$(workspace-cleanup-full "$target" 2>&1)"
             printf '%s' "$log" | grep -q 'nix-store not found'
-            test -f "$target/keep.txt"
-            test ! -e "$target/.alice/gcroot"
-            grep -qxF 'keep.txt' "$target/.alice/.gitignore"
-            ! grep -qxF '.alice/gcroot' "$target/.alice/.gitignore"
+            test -L "$target/keep.txt"
+            test ! -e "$state/alice"
             echo "PASS: gcroot-graceful-skip verified"
             touch $out
           '';
@@ -2488,8 +2418,8 @@ PYEOF
           # gcroot-dry-run
           #
           # --dry-run reports the would-be registration, never invokes
-          # the mock, and leaves no root — no .alice/ at all — behind on
-          # a fresh target.
+          # the mock, and leaves the global profile and the target
+          # untouched.
           # ------------------------------------------------------------------
           gcroot-dry-run = pkgs.runCommand "gcroot-dry-run" {
             nativeBuildInputs = gcrootCheckInputs;
@@ -2497,11 +2427,13 @@ PYEOF
             set -euo pipefail
             mock_log=$(mktemp)
             export NIX_STORE_MOCK_LOG="$mock_log"
+            state=$(mktemp -d)
+            export XDG_STATE_HOME="$state"
             target=$(mktemp -d)
             log="$(workspace-cleanup-full --dry-run "$target" 2>&1)"
-            printf '%s' "$log" | grep -q 'would register .alice/gcroot'
+            printf '%s' "$log" | grep -q 'would register GC root profile entry'
             test ! -s "$mock_log"
-            test ! -e "$target/.alice/gcroot"
+            test ! -e "$state/alice"
             test ! -e "$target/.alice"
             echo "PASS: gcroot-dry-run verified"
             touch $out
@@ -2510,10 +2442,13 @@ PYEOF
           # ------------------------------------------------------------------
           # gcroot-repoint
           #
-          # Switching configurations re-points the root at the new
-          # script output so dropped dependencies become collectible;
-          # the mock sees exactly one registration per run, and repeated
-          # runs of the same configuration keep the target stable.
+          # Switching configurations re-points the global profile at the
+          # new script output so dropped dependencies become collectible:
+          # a same-name switch re-points the entry in place, a switch to
+          # a different workspace on the same target supersedes (prunes)
+          # the old entry, the mock sees exactly one registration per
+          # run, and entries whose target directory no longer exists are
+          # pruned by profile maintenance on any later registering run.
           # ------------------------------------------------------------------
           gcroot-repoint = pkgs.runCommand "gcroot-repoint" {
             nativeBuildInputs = gcrootCheckInputs;
@@ -2521,19 +2456,39 @@ PYEOF
             set -euo pipefail
             mock_log=$(mktemp)
             export NIX_STORE_MOCK_LOG="$mock_log"
+            state=$(mktemp -d)
+            export XDG_STATE_HOME="$state"
+            profile="$state/alice/gcroots"
             target=$(mktemp -d)
             workspace-cleanup-full "$target" > /dev/null
             full_out="$(dirname "$(dirname "$(readlink -f "$(command -v workspace-cleanup-full)")")")"
-            test "$(readlink "$target/.alice/gcroot")" = "$full_out"
+            entry="$(find "$profile" -mindepth 1 -maxdepth 1 -type d)"
+            test "$(readlink "$entry/gcroot")" = "$full_out"
+            # Re-running the same configuration re-points the same entry
+            # (one registration per run, key stable).
             calls_before=$(wc -l < "$mock_log")
+            workspace-cleanup-full "$target" > /dev/null
+            test "$(readlink "$entry/gcroot")" = "$full_out"
+            calls_after=$(wc -l < "$mock_log")
+            test "$((calls_after - calls_before))" = 1
+            # Switching to a different workspace on the same target
+            # supersedes the old entry: the new one points at the new
+            # output and exactly one entry remains.
             workspace-cleanup-reduced "$target" > /dev/null
             reduced_out="$(dirname "$(dirname "$(readlink -f "$(command -v workspace-cleanup-reduced)")")")"
             test "$full_out" != "$reduced_out"
-            test "$(readlink "$target/.alice/gcroot")" = "$reduced_out"
-            calls_after=$(wc -l < "$mock_log")
-            test "$((calls_after - calls_before))" = 1
-            workspace-cleanup-reduced "$target" > /dev/null
-            test "$(readlink "$target/.alice/gcroot")" = "$reduced_out"
+            test ! -e "$entry"
+            entries=$(find "$profile" -mindepth 1 -maxdepth 1 -type d | wc -l)
+            test "$entries" = 1
+            entry="$(find "$profile" -mindepth 1 -maxdepth 1 -type d)"
+            test "$(readlink "$entry/gcroot")" = "$reduced_out"
+            # Deleting the target orphans the entry; any later
+            # registering run prunes it.
+            rm -rf "$target"
+            target2=$(mktemp -d)
+            log="$(workspace-cleanup-reduced "$target2" 2>&1)"
+            test ! -e "$entry"
+            printf '%s' "$log" | grep -q 'pruned stale GC root profile entry'
             echo "PASS: gcroot-repoint verified"
             touch $out
           '';
@@ -2653,27 +2608,44 @@ beta"
               fi
               unset NIX_ADD_FAIL
 
-              # Idempotent append: second add with same canon is no-op with message
+              # Idempotent add: first add inserts the canon-marked import
+              # and enable block into workspace.nix directly.
               export NIX_ADD_NAMES="sample"
               work=$(mktemp -d); mkws "$work"
               alice add --file "$work/.alice/workspace.nix" --target "$work/target" --no-switch "path:/tmp#sample" >out1.txt 2>&1
-              grep -q "created" out1.txt
-              count1=$(grep -c "canon:" "$work/target/.alice/extra-modules.nix")
+              grep -q "updated .*workspace.nix" out1.txt
+              grep -q "canon:" "$work/.alice/workspace.nix"
+              grep -q 'imports = \[ (builtins.getFlake "path:/tmp").workspaceModules."sample" \];' "$work/.alice/workspace.nix"
+              grep -q 'workspace."sample".enable = true;' "$work/.alice/workspace.nix"
+              count1=$(grep -c "canon:" "$work/.alice/workspace.nix")
+              # Second add with the same canon is a no-op with a message.
               alice add --file "$work/.alice/workspace.nix" --target "$work/target" --no-switch "path:/tmp#sample" >out2.txt 2>&1
               grep -q "already added" out2.txt
-              count2=$(grep -c "canon:" "$work/target/.alice/extra-modules.nix")
+              count2=$(grep -c "canon:" "$work/.alice/workspace.nix")
               if [ "$count1" != "$count2" ]; then
                 echo "FAIL: idempotent add duplicated entry"; exit 1
               fi
-              # workspace.nix untouched
-              if grep -q "extra-modules" "$work/.alice/workspace.nix" 2>/dev/null; then
-                echo "FAIL: workspace.nix must not be touched"; exit 1
+              # The manifest indirection is gone: nothing but workspace.nix.
+              if [ -e "$work/target/.alice/extra-modules.nix" ]; then
+                echo "FAIL: extra-modules.nix must not be created"; exit 1
+              fi
+              if [ -e "$work/.alice/extra-modules.nix" ]; then
+                echo "FAIL: extra-modules.nix must not be created"; exit 1
+              fi
+              # --no-switch does not provision.
+              if [ -e "$work/target/keep.txt" ]; then
+                echo "FAIL: --no-switch must not provision"; exit 1
               fi
 
-              # --no-switch only writes manifest
-              if [ ! -f "$work/target/.alice/extra-modules.nix" ]; then
-                echo "FAIL: manifest not created"; exit 1
-              fi
+              # Auto-init: adding into a directory without a workspace file
+              # initializes one and proceeds.  The initialized file uses
+              # the default workspace name, so pass --name explicitly
+              # (name detection is mocked to return "t" elsewhere).
+              work=$(mktemp -d)
+              mkdir -p "$work/target"
+              alice add --file "$work/.alice/workspace.nix" --target "$work/target" --name default --no-switch "path:/tmp#sample" >out3.txt 2>&1
+              grep -q "initializing" out3.txt
+              grep -q "canon:" "$work/.alice/workspace.nix"
 
               echo "PASS: alice-add-cli verified"
               touch $out

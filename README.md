@@ -176,76 +176,70 @@ link.
 | `--no-native` | | Force `workspace.native = false`, overriding the module declaration. |
 | `--harness <name>` | | Override `workspace.harnesses` — the target harnesses receiving `workspace.agent.*` assets — for this invocation only. Repeatable; repeated names collapse. Currently supported: `bob`, `claude`, `opencode`. |
 | `--host-binaries <file>` | | Path to the host binaries manifest. Defaults to `.alice/host-binaries` in the target directory. |
-| `--dry-run` | | Show planned writes, links, and removals; change nothing (the lock, ignore file, and repository configuration are left untouched). |
-| `--force` | | Also remove adopted or user-modified orphans that cleanup would otherwise preserve. |
-| `--no-clean` | | Keep orphans for this run; still provision and update the lock. |
+| `--dry-run` | | Show planned writes, links, and removals; change nothing. |
+| `--force` | | Replace non-alice artifacts that occupy desired asset paths. |
+| `--no-clean` | | Keep orphans for this run; still provision included assets. |
 | `--clean` | | Enable cleanup even when the workspace sets `workspace.cleanup.enable = false`. |
 | `--help` | `-h` | Show usage. |
 
 ### Cleaning up removed assets
 
-Provisioning is not just additive.  Every run records what it deployed into a
-single lock file at `<target>/.alice/workspace.lock` — one entry per asset with
-its target-relative path, kind (file, directory, or symlink), a content
-fingerprint (SHA-256 of file contents, or the link target for symlinks), an
-adoption flag, and the ignore lines alice owns.  A header names the
-workspace configuration that produced the lock.  The lock is deterministic
-(same configuration + same target state ⇒ same lock), replaced atomically, and
-its own path is listed in alice's ignore file.
+Provisioning is not just additive.  In native mode every file alice deploys is
+a **symlink into the Nix store** — content lives in the store, and the target
+directory holds links to it.  That makes alice's deployed state
+self-describing: a symlink whose target text points under the store root
+(`readlink` starts with `/nix/store/`) is one of alice's assets, no matter
+which configuration put it there.  Cleanup is therefore **scan-based** — no
+lock file, no recorded state:
 
-**Alice's ignore file.**  Every asset alice creates is ignored through a
-dedicated, alice-owned file at `<target>/.alice/.gitignore` — the target's
-root `.gitignore` is never created or modified and stays entirely yours.
-The file is rewritten deterministically on every run: one line per
-provisioned file, one per `.local/bin` package link, the lock's path, and
-the file's own path (entries with `dontIgnore = true` are skipped).
-Because a `.gitignore` inside `.alice/` only covers paths under `.alice/`,
-alice activates the file by setting the repository's `core.excludesFile`
-to `.alice/.gitignore` — relative when the target is the repository top
-level, absolute when it sits below it.  Targets outside a git repository
-get the file but no configuration (a note is printed).  The file is fully
-alice-owned: hand edits are overwritten on the next run, so keep personal
-rules in the root `.gitignore`; use `git add -f .alice/.gitignore` if you
-want alice's rules shared with the repository.  Targets deployed by older
-alice versions — ignore lines in the root `.gitignore` — migrate
-automatically: the next run removes exactly the lines the lock records
-and maintains them in `.alice/.gitignore` from then on.
+**Switching configurations.**  When a switch runs, alice scans the target for
+alice-owned symlinks and removes the ones the new configuration no longer
+declares: files, package links in `.local/bin/`, and directories that become
+empty as a result.  Everything else — user files, user symlinks, unmanaged
+directories — is never touched, because cleanup only ever removes
+store-resolving symlinks.
 
-**Switching configurations.**  When a switch runs against a target that
-already has a lock, alice diffs the lock against the newly evaluated
-configuration and removes assets the new configuration no longer declares:
-files, symlinks, package links in `.local/bin/`, directories that become
-empty, and their lines in alice's ignore file.  Content alice did not
-record is never touched, and a directory holding any unmanaged entry is left
-in place.
+**Exclusions.**  A few places are never treated as alice's own even when they
+resolve into the store: the `.git/` and `.alice/` subtrees, and top-level
+`result` / `result-*` Nix build-output links (so a user's `nix build` output
+survives every run).
 
-**Migration.**  The first run against a target without a lock only records the
-baseline — nothing is removed.  Cleanup begins with the *next* switch, so
-adopting the lock never deletes pre-existing state on its own.
-
-**Safety.**  Assets you have modified since provisioning — and files that
-existed before alice first wrote them (*adopted* files) — are preserved with a
-warning instead of removed.  Preserved orphans stay recorded in the lock, so a
-later run can still reconcile them.  Pass `--force` to remove them:
+**Safety at desired paths.**  Alice's own symlinks at desired paths are
+replaced unconditionally.  Any other artifact occupying a desired path — a
+user file, a user symlink, a directory — is foreign: it is preserved with a
+warning and the asset is skipped.  Pass `--force` to take the path over:
 
 ```bash
 alice switch --force
 ```
 
-**Preview.**  `--dry-run` prints the planned writes, links, and removals and
-changes nothing — the lock, ignore file, repository configuration, and target
-tree are left as they are.
+`--force` only affects provisioning at desired paths; cleanup never removes
+foreign artifacts under any flag.
+
+**Preview.**  `--dry-run` prints the planned writes, links, and removals
+(including empty-directory pruning, simulated exactly as the real run would
+perform it) and changes nothing.
 
 **Opting out.**  Cleanup can be disabled per run or per workspace:
 
 - `alice switch --no-clean` — keep orphans for this run, but still provision
-  and update the lock (the deferral is per-run; the next normal switch
-  reconciles them).
+  included assets.
 - `workspace.cleanup.enable = false` — same behavior declared in the module;
   `alice switch --clean` re-enables cleanup for one run.
-- `workspace.cleanup.record = false` — write no lock at all and remove an
-  existing one: provisioning becomes purely additive again and nothing is
-  ever cleaned up.
+- `workspace.cleanup.record` — deprecated no-op.  Alice records nothing
+  anymore; setting it to `false` prints a deprecation warning at provision
+  time.  Use `workspace.cleanup.enable` to control cleanup.
+
+**Non-native exemption.**  With `workspace.native = false`, assets are copied
+regular files — indistinguishable from user files — so scan-based cleanup
+cannot recognize them and orphans are left in place with an explanatory note.
+Remove them manually.
+
+**Committing.**  Git does not follow symlinks when committing, and alice no
+longer maintains any ignore file or repository configuration — what to commit
+is entirely your decision.  A typical choice is to ignore alice's deployed
+paths (or not) in your own `.gitignore`; teammates recover the full tree with
+a single `alice switch` either way.
 
 **`alice add`.**  To extend an existing workspace with a published `workspaceModule` from a flake, without hand-editing `workspace.nix`:
 
@@ -262,27 +256,29 @@ alice add --no-switch path:/path/to/upstream-flake#my-module
 ```
 
 `alice add` validates the flake and the requested module via `nix eval --impure`
-before touching any state. On success it appends the module to the
-alice-owned manifest at `.alice/extra-modules.nix` (created on the first
-`add` alongside `.alice/workspace.nix`) and then provisions the target — the
+before touching any state. On success it inserts the module — a
+`# canon:`-marked block with the `imports` entry and the matching
+`workspace.<module>.enable = true;` — directly into the `workspaces."<name>"`
+block of your `workspace.nix`, then provisions the target — the
 same build + deploy flow as `alice switch`, so `--harness`/`--native` overrides
 and `--dry-run`/`--force` continue to apply. Pass `--no-switch` to skip the
-provisioning step and only update the manifest. The manifest is intended to be
-committed: a fresh clone recovers the same workspace with a single
-`alice switch`, and remote flake refs (including `git+ssh://`) require
-network and credentials at both `add` and `switch` time, just like
-`init --flake` re-exports.
+provisioning step and only update `workspace.nix`. The edit is idempotent
+(re-adding the same module is a no-op) and is intended to be committed: a
+fresh clone recovers the same workspace with a single `alice switch`, and
+remote flake refs (including `git+ssh://`) require network and credentials at
+both `add` and `switch` time, just like `init --flake` re-exports.
 
 **`alice clean`.**  To reconcile a target without re-provisioning it, use:
 
 ```bash
-alice clean                 # remove orphans recorded in the lock
+alice clean                 # remove alice-owned orphans
 alice clean --dry-run       # preview the removals
-alice clean --force         # also remove adopted/modified orphans
+alice clean --force         # accepted for compatibility; cleanup only
+                            # removes alice-owned symlinks regardless
 ```
 
 `alice clean` evaluates the workspace configuration and runs only the
-reconciliation step against the recorded lock.  It accepts the same
+scan-based cleanup step.  It accepts the same
 `--file`/`--target`/`--name`/`--system` selection flags as `alice switch`.
 
 ### Garbage collection safety
@@ -293,43 +289,50 @@ generated harness configs all point at store paths.  A garbage collection run
 (`nix store gc`, `nix-collect-garbage`) would otherwise delete anything not
 otherwise referenced, silently breaking the deployed workspace.
 
-**The root.**  Every run that modifies the target — provisioning and
-`alice clean` alike — registers an indirect GC root at
-`<target>/.alice/gcroot` before writing or removing any asset:
+**The global profile.**  Every run that modifies the target — provisioning and
+`alice clean` alike — registers an indirect GC root in one global,
+alice-owned profile directory *outside any provisioned target*:
 
 ```bash
-nix-store --add-root <target>/.alice/gcroot -r <script-output>
+nix-store --add-root ~/.local/state/alice/gcroots/<key>/gcroot -r <script-output>
 ```
+
+(The profile lives under `${XDG_STATE_HOME:-$HOME/.local/state}/alice/gcroots`;
+each entry directory also holds a `target` sidecar naming the provisioned
+directory.)  The key is a hash of the resolved target path plus the workspace
+name, with a readable sanitized-name suffix, so one target/workspace pair maps
+to exactly one entry.
 
 The root points at the provisioning script's own store output rather than at
 a list of individual dependencies.  That output's closure transitively
 contains everything the run deploys: the packages behind `.local/bin` links,
-the `source` files copied into the target, and — because interpolated store
+the store files symlinked into the target, and — because interpolated store
 paths keep their string context — the executables named by MCP server
 `command` strings in generated configs.  One root therefore protects the
 whole deployment.
 
-**Lifecycle.**  The root lives inside the target, which makes it
-self-cleaning:
+**Lifecycle.**  Each registering run also performs profile maintenance,
+keeping the profile from growing without bound:
 
-- *Re-pointing.*  Each run re-registers the root against the script output it
+- *Re-pointing.*  Each run re-registers the entry against the script output it
   is about to deploy, so switching configurations moves the root to the new
   closure; dependencies dropped by the switch become collectible again.
-- *Deletion.*  Removing the target directory leaves the collector's
-  registration pointing at a nonexistent path; dangling registrations are
-  ignored, so the dependencies are released by a later collection run.  There
-  is no central state to prune and no separate command to run.
-- *Moving.*  Indirect roots cannot be moved: after relocating a target
-  (e.g. with `mv`), the stale registration keeps protecting the old closure
-  and the new location is unprotected until the next run heals it by
-  re-registering.  Run `alice switch` once from the new location.
+- *Superseding.*  A target is owned by exactly one workspace at a time:
+  switching a target to a different workspace prunes the previous
+  workspace's entry.
+- *Deletion.*  Entries whose recorded target directory no longer exists
+  (deleted or moved) are pruned by any later registering run, releasing the
+  dependencies for collection.
+- *Moving.*  After relocating a target (e.g. with `mv`), the old entry is
+  pruned on the next registering run and the new location is unprotected
+  until the next run heals it by registering.  Run `alice switch` once from
+  the new location.
 
 **Best effort.**  Registration never fails a run.  Without a `nix-store` on
 `PATH` — or in the standard NixOS and multi-user profile fallback locations —
 the run prints a note and continues; a failed registration prints a warning
-naming the error.  `--dry-run` reports `would register .alice/gcroot` and
-touches nothing.  The root is not part of the lock (it is derived state), and
-its `.alice/gcroot` ignore line appears only when a root actually exists.
+naming the error.  `--dry-run` reports
+`would register GC root profile entry` and touches nothing.
 
 **The `builtins.toString` caveat.**  The MCP-command mechanism relies on
 Nix's string context: `"${pkgs.hello}/bin/hello"` keeps the `hello`
@@ -411,9 +414,9 @@ examples/
   workspace.nix                  Extended workspace (shows override/extend pattern)
 .alice/
   workspace.nix                  This repo's own workspace (registers clinotes for OpenCode)
-  workspace.lock                 Deployed-state lock written by provisioning (gitignored)
-  .gitignore                     Alice-owned ignore file listing every provisioned asset
-  gcroot                         Indirect GC root anchoring the deployment's store dependencies (gitignored)
+                                 — provisioning keeps no state under .alice/ anymore: assets
+                                 are store symlinks and GC roots live in the global profile
+                                 (~/.local/state/alice/gcroots)
 AGENTS.md                        Standing instructions for coding agents (dev shell, memory)
 .envrc                           direnv entry point (`use flake`)
 ```
@@ -669,46 +672,46 @@ the clinotes integration:
 
 The cleanup behavior is covered by a family of checks that switch one temp
 target between two configurations (`cleanup-full` → `cleanup-reduced`) and
-assert the resulting tree and lock:
+assert the resulting tree:
 
-- **`cleanup-removes-orphans`** — assets dropped from the configuration are
-  removed, remaining assets survive, and the lock names the new
-  configuration.
-- **`cleanup-preserves-modified`** — a user-modified orphan is preserved with
-  a warning and removed by a later `--force` run.
-- **`cleanup-baseline-adoption`** — a pre-existing file is *adopted*
-  (flagged `A` in the lock), preserved as an orphan without `--force`, and
-  removed with it.
-- **`cleanup-dry-run`** — planned removals are printed, the tree and lock
-  stay byte-identical.
-- **`cleanup-opt-outs`** — `--no-clean`, `workspace.cleanup.enable = false`,
-  and `workspace.cleanup.record = false` each leave orphans in place (and
-  the last removes the lock entirely).
-- **`cleanup-unmanaged-and-gitignore`** — unmanaged files and directories
-  survive cleanup; the root `.gitignore` is left byte-identical while
-  removed assets drop their lines in `.alice/.gitignore`.
+- **`cleanup-removes-orphans`** — native assets deploy as store symlinks;
+  assets dropped from the configuration are removed (directories that become
+  empty are pruned), remaining assets survive, no state is left under
+  `.alice/`, and the run reports the removals.
+- **`concat-orphan-removed`** — a previously deployed concatenated
+  `AGENTS.md` is removed as an orphan after the configuration drops it.
+- **`cleanup-preserves-modified`** — a user artifact over a deployed path is
+  never removed by cleanup (even with `--force`); a user artifact at a
+  desired path is preserved with a warning until `--force` takes the path
+  over.
+- **`cleanup-foreign-artifacts`** — scan-based cleanup only claims
+  store-resolving symlinks: user files, relative symlinks, top-level
+  `result`/`result-*` build links, and `.git/`/`.alice/` content are never
+  removed, regardless of `--force`.
+- **`cleanup-dry-run`** — planned removals and directory prunes are printed
+  (emptiness simulated exactly as the real run would perform it) and the
+  tree stays byte-identical.
+- **`cleanup-opt-outs`** — `--no-clean` and `workspace.cleanup.enable =
+  false` each leave orphans in place; the deprecated
+  `workspace.cleanup.record = false` warns and proceeds with default
+  behavior.
+- **`cleanup-nonnative-exempt`** — non-native deployments write copied
+  regular files that the scan cannot recognize: orphans are left in place
+  with an explanatory note.
+- **`cleanup-unmanaged`** — user content inside harness directories survives
+  cleanup, and alice never touches git state: no ignore files are created,
+  the root `.gitignore` and repository configuration stay exactly as they
+  were.
 - **`cleanup-symlinks`** — orphaned package links are removed, unmanaged
   links in `.local/bin/` are preserved.
-- **`cleanup-lock-self-ignore`** — the lock exists, is versioned, and both
-  it and the ignore file are listed in `.alice/.gitignore`.
-- **`cleanup-lock-determinism`** — provisioning the same configuration
+- **`cleanup-relics-removed`** — state relics from older alice versions
+  (the workspace lock, the dedicated ignore file, the per-target GC root,
+  and staging leftovers) are removed on the next run with a report, while
+  user files under `.alice/` survive; `--dry-run` reports without removing.
+- **`deployment-determinism`** — provisioning the same configuration
   twice, and through both `mkWorkspaceConfig .provision` and the legacy
-  `mkWorkspace`, yields byte-identical target trees including the lock.
-- **`ignore-file-provisions`** — provisioning into a git repository never
-  creates the root `.gitignore`, sets `core.excludesFile` to the relative
-  `.alice/.gitignore`, and every line is honored by `git check-ignore`
-  from the repository root and from a subdirectory.
-- **`ignore-file-migration`** — a legacy deployment (alice lines in the
-  root `.gitignore`) migrates on the next run: exactly the recorded lines
-  leave the root file, user lines survive, and a second run is a no-op.
-- **`ignore-file-non-repo`** — a target outside any git repository gets
-  the maintained ignore file and an informational note instead of
-  repository configuration.
-- **`ignore-file-symlinks`** — package links in `.local/bin/` are ignored
-  while deployed and their lines disappear with the link.
-- **`ignore-file-determinism`** — the ignore file is byte-identical across
-  targets, and `--dry-run` reports the rewrite and configuration without
-  performing either (fresh and legacy targets).
+  `mkWorkspace`, yields byte-identical target trees, symlink targets
+  included.
 - **`alice-clean-cli`** — `alice clean` resolves the workspace and invokes
   the provisioning script with `--clean-only` plus the forwarded
   `--dry-run`/`--force` flags (against a mocked `nix`).
@@ -920,9 +923,11 @@ All options are set inside the `workspaces."<name>"` block.
 | **Type** | `attrsOf fileEntry` |
 | **Default** | `{}` |
 
-Files written directly into the target directory.  The attribute name is the
+Files deployed directly into the target directory.  The attribute name is the
 relative destination path (including subdirectories).  The value is either a
-plain string or a `{ text = …; }` / `{ source = …; }` submodule.
+plain string or a `{ text = …; }` / `{ source = …; }` submodule.  In native
+mode (the default) every deployed file is a symlink into the Nix store; with
+`workspace.native = false` it is a copied regular file.
 
 ### `workspace.bob.rules`
 
@@ -1015,9 +1020,10 @@ modify them (OpenCode deep-merges configs from both locations).
   ```
 
   Earlier versions concatenated rule fragments into `AGENTS.md` /
-  `.hermes.md`; that behavior is gone. A previously deployed concatenated
-  file is alice-recorded in the workspace lock, so the next `alice switch`
-  after migrating removes it as an orphan unless you re-declare it.
+  `.hermes.md`; that behavior is gone. A concatenated file deployed by a
+  current alice version is a store symlink, so the next `alice switch`
+  after dropping the declaration removes it as an orphan; one left behind
+  by an older version is a plain copy — remove it manually.
 
 #### Skills
 
@@ -1061,9 +1067,11 @@ Notes:
 
 #### Shared behaviors
 
-- **Auto-ignore**: like every file the module writes, harness files are
-  listed in alice's ignore file (`.alice/.gitignore`) unless the entry sets
-  `dontIgnore = true`.
+- **Git visibility**: alice maintains no ignore file and touches no
+  repository configuration — every deployed asset is a store symlink, and
+  what to commit is your decision (see
+  [Cleaning up removed assets](#cleaning-up-removed-assets)).  The
+  `dontIgnore` entry option is a deprecated no-op.
 - **Duplicate targets**: if two options resolve to the same target path
   (e.g. `workspace.file.".bob/rules/x.md"` alongside
   `workspace.bob.rules."x.md"`), evaluation fails with an error naming both
@@ -1164,11 +1172,12 @@ how `--host-binaries` interacts with this option.
 | **Type** | `bool` |
 | **Default** | `true` |
 
-Whether switches reconcile the deployed workspace against the recorded lock
-(see [Cleaning up removed assets](#cleaning-up-removed-assets)).  When
-`false`, provisioning is purely additive: orphans are kept (but stay recorded,
-so cleanup can be re-enabled later or forced for one run with
-`alice switch --clean`).
+Whether switches remove alice-owned assets the configuration no longer
+declares (see [Cleaning up removed assets](#cleaning-up-removed-assets)).
+When `false`, provisioning is purely additive: orphans are kept (the next
+normal switch, or `alice switch --clean` for one run, reconciles them).
+Non-native deployments are exempt — copied assets cannot be recognized as
+alice-owned.
 
 ### `workspace.cleanup.record`
 
@@ -1177,17 +1186,19 @@ so cleanup can be re-enabled later or forced for one run with
 | **Type** | `bool` |
 | **Default** | `true` |
 
-Whether provisioning maintains `<target>/.alice/workspace.lock`.  When
-`false`, no lock is written (and an existing one is removed) — cleanup becomes
-impossible because nothing records what alice deployed.
+Deprecated no-op.  Alice records no deployed state — cleanup discovers
+alice's assets by scanning for store-resolving symlinks.  The option is
+kept so existing workspace files keep evaluating; setting it to `false`
+prints a deprecation warning at provision time.  Use
+`workspace.cleanup.enable` to control cleanup.
 
 ### `fileEntry` submodule
 
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `text` | `lines` or `null` | `null` | Inline text content. |
-| `source` | `path` or `null` | `null` | Nix path (file or directory) to copy into the target. |
-| `dontIgnore` | `bool` | `false` | When `true`, this file is **not** listed in alice's ignore file (`.alice/.gitignore`). By default every file written by the module is ignored there. |
+| `source` | `path` or `null` | `null` | Nix path (file or directory) to deploy into the target (symlinked in native mode, copied in non-native mode). |
+| `dontIgnore` | `bool` | `false` | Deprecated no-op — alice no longer maintains an ignore file. |
 
 A plain string is automatically coerced to `{ text = "…"; }`, and a bare path
 value to `{ source = <path>; }` — so `workspace.file."data.txt" = ./data.txt;`
@@ -1246,13 +1257,13 @@ script has two Nix expression files baked in at build time:
    `--arg` / `--argstr`, keeping the expression file itself static.
 
 3. **Provision** — the resulting `workspace-<name>` script is executed against
-   the target directory.  It first registers an indirect GC root at
-   `.alice/gcroot` pointing at its own store output (see
-   [Garbage collection safety](#garbage-collection-safety)), then writes the
-   declared assets, rewrites `.alice/.gitignore` and activates it via
-   `core.excludesFile`, reconciles the deployed state against
-   `.alice/workspace.lock` (removing orphans, preserving adopted or modified
-   files), and rewrites the lock — see
+   the target directory.  It first registers an indirect GC root in the
+   global alice-owned profile directory, pointing at its own store output
+   (see [Garbage collection safety](#garbage-collection-safety)), removes
+   state relics left by older alice versions, writes the declared assets
+   (store symlinks in native mode), and then runs scan-based cleanup:
+   alice-owned symlinks the configuration no longer declares are removed —
+   see
    [Cleaning up removed assets](#cleaning-up-removed-assets).
 
 This is the same evaluation model as `home-manager switch`: the host's Nix

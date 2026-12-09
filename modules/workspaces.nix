@@ -127,9 +127,10 @@ let
         type        = lib.types.bool;
         default     = false;
         description = ''
-          When true, this file is not listed in alice's ignore file
-          (`.alice/.gitignore`).  By default every file written by the
-          module is ignored there.
+          Deprecated no-op.  Alice no longer maintains an ignore
+          file: native-mode assets are symlinks into the Nix store,
+          and users decide for themselves what to commit.  The option
+          is kept so existing workspace files keep evaluating.
         '';
       };
     };
@@ -415,12 +416,13 @@ let
             type        = lib.types.bool;
             default     = true;
             description = ''
-              When `true` (the default), provisioning removes assets recorded in
-              the target's `.alice/workspace.lock` that the current configuration
-              no longer declares, subject to the safety rules: adopted and
-              user-modified assets are preserved unless `--force` is given.
+              When `true` (the default), provisioning removes alice-owned
+              assets (symlinks resolving into the Nix store) that the
+              current configuration no longer declares; user files,
+              directories, and foreign symlinks are never touched.
               `alice switch --no-clean` overrides this per run; `--clean`
-              re-enables it.
+              re-enables it.  Non-native deployments are exempt: copied
+              assets cannot be recognized as alice-owned.
             '';
           };
 
@@ -428,12 +430,12 @@ let
             type        = lib.types.bool;
             default     = true;
             description = ''
-              When `true` (the default), provisioning records the deployed
-              workspace in `<target>/.alice/workspace.lock` and lists the lock
-              path in alice's ignore file (`.alice/.gitignore`).  Set to
-              `false` to write no lock at all and skip state-based cleanup
-              (useful for packaged images); any existing lock is removed on
-              the next run.
+              Deprecated no-op.  Alice no longer records deployed state
+              in a lock file — cleanup discovers alice's assets by
+              scanning for store-resolving symlinks.  The option is
+              kept so existing workspace files keep evaluating; setting
+              it to `false` prints a deprecation warning at provision
+              time.  Use `workspace.cleanup.enable` to control cleanup.
             '';
           };
         };
@@ -1078,15 +1080,26 @@ let
         ) (lib.attrNames entries);
 
       # Every file the script must write: target path, source, kind.
+      # In native mode every entry is deployed as a symlink into the
+      # store (see the symlink-provisioning capability); non-native
+      # targets cannot assume the store, so entries are copied files.
+      # Directory sources only ever occur in native mode (non-native
+      # rejects `source` at evaluation time), so their members are
+      # always symlinks.
+      nativeDeploy = cfg.native;
       fileWrites = lib.concatMap (p:
         let
           e      = allFiles.${p};
           stored = toStorePath p e;
         in
         if isDirSource e
-        then map (f: { target = "${p}/${f.path}"; src = f.src; kind = f.kind; })
+        then map (f: { target = "${p}/${f.path}"; src = f.src; kind = "symlink"; })
                  (listSourceFiles stored "")
-        else [{ target = p; src = stored; kind = "file"; }]
+        else [{
+          target = p;
+          src    = stored;
+          kind   = if nativeDeploy then "symlink" else "file";
+        }]
       ) (lib.attrNames allFiles);
 
       # Package binaries symlinked into .local/bin/.
@@ -1100,12 +1113,6 @@ let
         then map (n: { link = ".local/bin/${n}"; target = "${binDir}/${n}"; }) names
         else []
       ) cfg.packages;
-
-      # Every alice-created asset that participates in ignoring: file assets
-      # (honoring dontIgnore) plus the .local/bin symlinks from packages.
-      ignorePaths = (lib.filter (p: !(allFiles.${p}.dontIgnore or false))
-                         (lib.attrNames allFiles))
-                    ++ map (l: l.link) linkEntries;
 
       # Direct interpolation (not `toString`) so path values keep their string
       # context: Nix then imports the path into the store as an input of the
@@ -1121,11 +1128,13 @@ let
       linkEntriesText = lib.concatStringsSep "\n"
         (map (l: "  ${tsv l.link l.target}") linkEntries);
 
-      ignoreEntriesText = lib.concatStringsSep "\n"
-        (map (p: "  ${lib.escapeShellArg p}") ignorePaths);
-
       cleanDefault  = if cfg.cleanup.enable then "1" else "0";
+      # workspace.cleanup.record is a deprecated no-op: nothing is
+      # recorded anymore (cleanup is scan-based), but the value is kept
+      # so old workspace files still evaluate and run a deprecation
+      # note when set to false.
       recordDefault = if cfg.cleanup.record then "1" else "0";
+      nativeFlag    = if cfg.native then "1" else "0";
       harnessesText = lib.concatStringsSep " " (lib.unique cfg.harnesses);
 
       # One `warn` line per skipped-rules source, spliced into the script
@@ -1145,8 +1154,8 @@ let
     builtins.deepSeq checks
     provisionPkgs.writeShellApplication {
       name          = "workspace-${name}";
-      runtimeInputs = [ provisionPkgs.coreutils provisionPkgs.gnugrep
-                         provisionPkgs.git ];
+      runtimeInputs = [ provisionPkgs.coreutils provisionPkgs.findutils
+                         provisionPkgs.gnugrep ];
 
       text = ''
         set -euo pipefail
@@ -1155,14 +1164,16 @@ let
           cat <<'USAGE'
         Usage: workspace-${name} [OPTIONS] <directory>
 
-        Sets up the "${name}" workspace in the given directory and removes
-        assets that a previous deployment recorded but this configuration no
-        longer includes.
+        Sets up the "${name}" workspace in the given directory.  Native-mode
+        assets are deployed as symlinks into the Nix store; assets alice
+        deployed previously but this configuration no longer includes are
+        removed (scan-based cleanup: only alice-owned store symlinks are
+        ever touched).
 
         Options:
           --dry-run     Show planned writes, links, and removals without changing anything.
-          --force       Remove adopted or user-modified orphans that are otherwise preserved.
-          --no-clean    Keep orphans; still provision and update the lock.
+          --force       Replace non-alice artifacts that occupy desired paths.
+          --no-clean    Keep orphans; still provision included assets.
           --clean       Enable cleanup even when the workspace disables it.
           --clean-only  Remove orphans only; do not write included assets.
           -h, --help    Show this help.
@@ -1174,9 +1185,9 @@ let
 
         CLEAN_DEFAULT=${cleanDefault}
         RECORD_DEFAULT=${recordDefault}
+        NATIVE=${nativeFlag}
         HARNESSES=${lib.escapeShellArg harnessesText}
         WS_NAME=${lib.escapeShellArg name}
-        LOCK_REL=".alice/workspace.lock"
 
         DRY_RUN=0
         FORCE=0
@@ -1232,17 +1243,20 @@ let
         fi
 
         TARGET_DIR="$(cd "$TARGET_DIR" && pwd)"
-        LOCK="$TARGET_DIR/$LOCK_REL"
-        ALICE_IGNORE="$TARGET_DIR/.alice/.gitignore"
-        ROOT_GITIGNORE="$TARGET_DIR/.gitignore"
 
         # Effective cleanup: module default, overridden by --clean / --no-clean.
         CLEAN_ACTIVE="$CLEAN_DEFAULT"
         if [ -n "$CLEAN_OVERRIDE" ]; then CLEAN_ACTIVE=1; fi
         if [ "$NO_CLEAN" = "1" ]; then CLEAN_ACTIVE=0; fi
-        if [ "$RECORD_DEFAULT" = "0" ]; then CLEAN_ACTIVE=0; fi
 
         warn() { printf 'alice: %s\n' "$*" >&2; }
+
+        # workspace.cleanup.record is a deprecated no-op: nothing is
+        # recorded anymore (cleanup is scan-based).  record = false used
+        # to disable cleanup entirely, so warn on that value.
+        if [ "$RECORD_DEFAULT" = "0" ]; then
+          warn "workspace.cleanup.record is deprecated and has no effect; use workspace.cleanup.enable to control cleanup"
+        fi
 
         # Rules for harnesses without native rules support are skipped
         # (deprecated concatenation behavior); report each skipped source.
@@ -1264,85 +1278,30 @@ let
           return 0
         }
 
-        declare -A OLD_KIND=() OLD_FP=() OLD_ADOPT=() OLD_GI=()
-        HAVE_LOCK=0
-        OLD_WS=""
-
-        if [ -f "$LOCK" ]; then
-          HAVE_LOCK=1
-          while IFS=$'\t' read -r k p f a || [ -n "$k" ]; do
-            case "$k" in
-              alice-workspace-lock) ;;
-              workspace) OLD_WS="$p" ;;
-              file|dir|symlink)
-                if is_valid_rel "$p"; then
-                  OLD_KIND["$p"]="$k"
-                  OLD_FP["$p"]="$f"
-                  OLD_ADOPT["$p"]="''${a:--}"
-                else
-                  warn "ignoring invalid lock path: $p"
-                fi
-                ;;
-              gitignore)
-                if is_valid_rel "$p"; then OLD_GI["$p"]=1; fi
-                ;;
-              "") ;;
-              *) warn "ignoring unknown lock entry: $k" ;;
-            esac
-          done < "$LOCK"
+        # Store directory for alice-ownership checks: a symlink is
+        # alice's deployed asset iff its target text points under the
+        # Nix store root (dangling links still count — the store path
+        # may already have been collected).
+        STORE_DIR="/nix/store"
+        if command -v nix-store >/dev/null 2>&1; then
+          STORE_DIR="$(nix-store --print-store-dir 2>/dev/null || printf '%s' "$STORE_DIR")"
         fi
 
-        if [ "$HAVE_LOCK" = "1" ] && [ -n "$OLD_WS" ] && [ "$OLD_WS" != "$WS_NAME" ]; then
-          echo "alice: note: this target was last deployed from workspace '$OLD_WS'; reconciling to '$WS_NAME'."
-        fi
-
-        declare -A NEW_KIND=() NEW_FP=() NEW_ADOPT=() NEW_GI=()
-
-        adopt_for() {
-          local p="$1"
-          if [ -n "''${OLD_KIND[$p]+x}" ]; then
-            printf '%s' "''${OLD_ADOPT[$p]:--}"
-          elif [ -e "$TARGET_DIR/$p" ] || [ -L "$TARGET_DIR/$p" ]; then
-            printf 'A'
-          else
-            printf '-'
-          fi
+        is_alice_owned() {
+          local p="$1" t
+          [ -L "$p" ] || return 1
+          t="$(readlink "$p")"
+          case "$t" in
+            "$STORE_DIR") return 0 ;;
+            "$STORE_DIR"/*) return 0 ;;
+          esac
+          return 1
         }
 
         ensure_dir_chain() {
           local rel="$1"
           if [ -z "$rel" ] || [ "$rel" = "." ]; then return 0; fi
-          local acc="" part
-          local IFS='/'
-          for part in $rel; do
-            [ -z "$part" ] && continue
-            if [ -z "$acc" ]; then acc="$part"; else acc="$acc/$part"; fi
-            if [ ! -d "$TARGET_DIR/$acc" ]; then
-              if [ "$DRY_RUN" = "0" ]; then mkdir -p "$TARGET_DIR/$acc"; fi
-              NEW_KIND["$acc"]="dir"
-              NEW_FP["$acc"]="-"
-              NEW_ADOPT["$acc"]="-"
-            fi
-          done
-        }
-
-        # Keep lock directory entries that are still ancestors of a desired
-        # asset; only directories with no remaining desired descendant become
-        # pruning candidates.
-        carry_over_dirs() {
-          local p q keep
-          for p in "''${!OLD_KIND[@]}"; do
-            [ "''${OLD_KIND[$p]}" = "dir" ] || continue
-            keep=0
-            for q in "''${!NEW_KIND[@]}"; do
-              case "$q" in "$p"/*) keep=1; break ;; esac
-            done
-            if [ "$keep" = "1" ]; then
-              NEW_KIND["$p"]="dir"
-              NEW_FP["$p"]="-"
-              NEW_ADOPT["$p"]="-"
-            fi
-          done
+          if [ "$DRY_RUN" = "0" ]; then mkdir -p "$TARGET_DIR/$rel"; fi
         }
 
         WRITE_ENTRIES=(
@@ -1353,139 +1312,64 @@ let
         ${linkEntriesText}
         )
 
-        IGNORE_PATHS=(
-        ${ignoreEntriesText}
-        )
-
-        # Rewrite the dedicated alice-owned ignore file.  A .gitignore inside
-        # .alice/ only covers paths under .alice/, so the file is activated
-        # for the whole working tree by set_repo_config below.  The line set
-        # is every alice-created asset still present that does not opt out:
-        # desired file assets and package links, plus lock-recorded lines
-        # whose asset survived (preserved or deferred orphans), plus the
-        # file itself, the lock (when recording is enabled), and the GC
-        # root (when one was registered).
-        write_ignore_file() {
-          local -a lines=()
-          local p
-          for p in "''${IGNORE_PATHS[@]}"; do
-            is_valid_rel "$p" || continue
-            if [ -e "$TARGET_DIR/$p" ] || [ -L "$TARGET_DIR/$p" ]; then
-              lines+=("$p")
-              NEW_GI["$p"]=1
-            fi
-          done
-          for p in "''${!OLD_GI[@]}"; do
-            if [ -e "$TARGET_DIR/$p" ] || [ -L "$TARGET_DIR/$p" ]; then
-              lines+=("$p")
-              NEW_GI["$p"]=1
-            fi
-          done
-          lines+=(".alice/.gitignore")
-          if [ "$RECORD_DEFAULT" = "1" ]; then
-            lines+=(".alice/workspace.lock")
-          fi
-          if [ "$GCROOT_OK" = "1" ]; then
-            lines+=(".alice/gcroot")
-          fi
-          if [ "$DRY_RUN" = "1" ]; then
-            echo "  would update .alice/.gitignore"
-            return 0
-          fi
-          mkdir -p "$TARGET_DIR/.alice"
-          local tmp
-          tmp="$(mktemp "$TARGET_DIR/.alice/gitignore.XXXXXX")"
-          printf '%s\n' "''${lines[@]}" | LC_ALL=C sort -u > "$tmp"
-          mv "$tmp" "$ALICE_IGNORE"
-          echo "  updated .alice/.gitignore"
-        }
-
-        # Legacy migration: earlier alice versions appended ignore lines to
-        # the target's root .gitignore.  Ownership moves to .alice/.gitignore
-        # by removing exactly the lines the lock records — plus the lock
-        # self-ignore line alice used to append — leaving every other line
-        # and the file itself untouched.  Exact-line matching makes this
-        # idempotent; on already-migrated targets nothing matches.
-        migrate_root_gitignore() {
-          [ -f "$ROOT_GITIGNORE" ] || return 0
-          local -a to_remove=(".alice/workspace.lock")
-          local p found=0
-          for p in "''${!OLD_GI[@]}"; do to_remove+=("$p"); done
-          for p in "''${to_remove[@]}"; do
-            if grep -qxF "$p" "$ROOT_GITIGNORE"; then
+        # Remove state relics from older alice versions: the workspace
+        # lock, the dedicated ignore file, the per-target GC root, and
+        # their staging leftovers.  Naturally idempotent — removal
+        # happens exactly when the relic is present.  Everything else
+        # under .alice/ (workspace.nix, extra-modules.nix,
+        # host-binaries, ...) is user state and stays untouched.
+        remove_relics() {
+          local r f
+          for r in ".alice/workspace.lock" ".alice/.gitignore" ".alice/gcroot"; do
+            if [ -e "$TARGET_DIR/$r" ] || [ -L "$TARGET_DIR/$r" ]; then
               if [ "$DRY_RUN" = "1" ]; then
-                echo "  would remove .gitignore line: $p"
+                echo "  would remove legacy relic: $r"
               else
-                echo "  removed .gitignore line: $p"
+                rm -rf "''${TARGET_DIR:?}/$r"
+                echo "  removed legacy relic: $r"
               fi
-              found=1
             fi
           done
-          if [ "$found" = "0" ]; then return 0; fi
-          if [ "$DRY_RUN" = "1" ]; then return 0; fi
-          local tmp
-          tmp="$(mktemp)"
-          printf '%s\n' "''${to_remove[@]}" \
-            | grep -vxF -f - "$ROOT_GITIGNORE" > "$tmp" || true
-          cat "$tmp" > "$ROOT_GITIGNORE"
-          rm -f "$tmp"
+          for f in "$TARGET_DIR"/.alice/workspace.lock.* "$TARGET_DIR"/.alice/gitignore.*; do
+            [ -e "$f" ] || [ -L "$f" ] || continue
+            if [ "$DRY_RUN" = "1" ]; then
+              echo "  would remove legacy relic: ''${f#"$TARGET_DIR"/}"
+            else
+              rm -f "$f"
+              echo "  removed legacy relic: ''${f#"$TARGET_DIR"/}"
+            fi
+          done
         }
 
-        # Point git at the dedicated ignore file so its lines apply to the
-        # whole working tree.  Relative value when the target is the top
-        # level (survives repository relocation); absolute when the target
-        # sits below the top level; informational skip outside a repository.
-        set_repo_config() {
-          local toplevel value cur
-          toplevel="$(git -C "$TARGET_DIR" rev-parse --show-toplevel 2>/dev/null || true)"
-          if [ -z "$toplevel" ]; then
-            echo "alice: note: target is not inside a git repository; skipping ignore configuration"
-            return 0
-          fi
-          if [ "$toplevel" = "$TARGET_DIR" ]; then
-            value=".alice/.gitignore"
-          else
-            value="$ALICE_IGNORE"
-          fi
-          cur="$(git -C "$TARGET_DIR" config core.excludesFile 2>/dev/null || true)"
-          if [ "$cur" = "$value" ]; then return 0; fi
-          if [ -n "$cur" ]; then
-            warn "overriding core.excludesFile (was: $cur)"
-          fi
-          if [ "$DRY_RUN" = "1" ]; then
-            echo "  would set core.excludesFile = $value"
-          else
-            git -C "$TARGET_DIR" config core.excludesFile "$value"
-            echo "  set core.excludesFile = $value"
-          fi
-        }
-
-        # Register an indirect GC root at <target>/.alice/gcroot pointing
-        # at this script's own store output.  The output's closure contains
-        # every store dependency alice deploys (package links in .local/bin,
-        # MCP command paths in generated configs, source content), so one
-        # root protects the whole deploy.  The root lives inside the target:
-        # deleting the target leaves the collector registration dangling
-        # and ignored, releasing the dependencies.  Best-effort by design —
-        # a missing nix-store or a failed registration never fails a run.
-        # The ambient PATH is reachable because writeShellApplication
-        # prefixes runtimeInputs onto it rather than replacing it.
-        GCROOT_OK=0
+        # Register an indirect GC root for this script's own store output
+        # in one global alice-owned profile directory, outside any
+        # provisioned target:  the alice/gcroots directory under
+        # XDG_STATE_HOME (default: ~/.local/state), keyed by the resolved
+        # target path and workspace name.  Each
+        # entry is a small directory holding the `gcroot` symlink (via
+        # nix-store --add-root) plus a `target` sidecar naming the
+        # provisioned directory, which makes stale entries self-describing
+        # for pruning.  The output's closure contains every store
+        # dependency alice deploys (package links in .local/bin, MCP
+        # command paths, symlinked file content), so one root protects
+        # the whole deploy.  Best-effort by design — a missing nix-store
+        # or a failed registration never fails a run.  The ambient PATH
+        # is reachable because writeShellApplication prefixes
+        # runtimeInputs onto it rather than replacing it.
+        PROFILE_BASE="''${XDG_STATE_HOME:-''${HOME:-}/.local/state}/alice/gcroots"
         register_gc_root() {
-          GCROOT_OK=0
-          local self out nix_store err
+          local self out nix_store err key entry
           self="$(readlink -f "$0")"
           out="$(dirname "$(dirname "$self")")"
           case "$out" in
-            /nix/store/*) ;;
+            "$STORE_DIR"/*) ;;
             *)
               echo "alice: note: not running from the Nix store; skipping GC root registration"
               return 0
               ;;
           esac
-          if [ "$DRY_RUN" = "1" ]; then
-            echo "  would register .alice/gcroot"
-            GCROOT_OK=1
+          if [ -z "''${XDG_STATE_HOME:-}" ] && [ -z "''${HOME:-}" ]; then
+            echo "alice: note: no home or state directory; skipping GC root registration"
             return 0
           fi
           nix_store=""
@@ -1499,13 +1383,42 @@ let
             echo "alice: note: nix-store not found; skipping GC root registration"
             return 0
           fi
-          mkdir -p "$TARGET_DIR/.alice"
-          if err="$("$nix_store" --add-root "$TARGET_DIR/.alice/gcroot" -r "$out" 2>&1)"; then
-            echo "  registered .alice/gcroot"
-            GCROOT_OK=1
-          else
-            warn "could not register GC root .alice/gcroot: $(printf '%s' "$err" | head -n1)"
+          # Deterministic key: hash of the resolved target path plus the
+          # workspace name, with a readable suffix for `ls`-ability.
+          key="$(printf '%s\0%s' "$TARGET_DIR" "$WS_NAME" \
+                | sha256sum | cut -c1-16)-$(printf '%s' "$WS_NAME" | tr -c 'a-zA-Z0-9_.-' '-')"
+          entry="$PROFILE_BASE/$key"
+          if [ "$DRY_RUN" = "1" ]; then
+            echo "  would register GC root profile entry: ''${entry#"$HOME"/}"
+            return 0
           fi
+          if err="$(mkdir -p "$entry" \
+                    && printf '%s\n' "$TARGET_DIR" > "$entry/target" \
+                    && "$nix_store" --add-root "$entry/gcroot" -r "$out" 2>&1)"; then
+            echo "  registered GC root profile entry: ''${entry#"$HOME"/}"
+          else
+            warn "could not register GC root: $(printf '%s' "$err" | head -n1)"
+            return 0
+          fi
+          # Profile maintenance: prune entries whose recorded target
+          # directory no longer exists (deleted or moved), and entries
+          # this same target recorded under a different workspace — a
+          # target is owned by exactly one workspace at a time, so the
+          # previous workspace's entry is superseded.  Both release
+          # those deployments' dependencies for collection.
+          local d t
+          for d in "$PROFILE_BASE"/*/; do
+            [ -d "$d" ] || continue
+            t=""
+            [ -f "$d/target" ] && t="$(<"$d/target")"
+            if [ -n "$t" ] && [ ! -d "$t" ]; then
+              rm -rf "$d"
+              echo "  pruned stale GC root profile entry: ''${d#"$HOME"/}"
+            elif [ "$t" = "$TARGET_DIR" ] && [ "$d" != "$entry/" ]; then
+              rm -rf "$d"
+              echo "  pruned superseded GC root profile entry: ''${d#"$HOME"/}"
+            fi
+          done
         }
 
         echo "Setting up workspace '${name}' in $TARGET_DIR ..."
@@ -1518,8 +1431,51 @@ let
         fi
 
         # Before any asset is written: anchor the store dependencies this
-        # run deploys against garbage collection.
+        # run deploys against garbage collection, and clear state relics
+        # left behind by older alice versions.
         register_gc_root
+        remove_relics
+
+        # Desired asset set (target-relative paths) — the basis for both
+        # provisioning and scan-based cleanup, in provisioning and
+        # --clean-only modes alike.
+        declare -A DESIRED=()
+        for entry in "''${WRITE_ENTRIES[@]}"; do
+          IFS=$'\t' read -r target src kind <<< "$entry"
+          is_valid_rel "$target" && DESIRED["$target"]=1
+        done
+        for entry in "''${LINK_ENTRIES[@]}"; do
+          IFS=$'\t' read -r link target <<< "$entry"
+          is_valid_rel "$link" && DESIRED["$link"]=1
+        done
+
+        # Take over a desired path.  Alice's own store symlinks are
+        # replaced unconditionally; any other artifact occupying the
+        # path is foreign — preserved (and the asset skipped) unless
+        # --force asks alice to take the path over.  A directory at a
+        # desired path is always foreign: alice never deploys
+        # directories as assets.
+        take_over_path() {
+          local rel="$1"
+          local dest="$TARGET_DIR/$rel"
+          if [ -e "$dest" ] || [ -L "$dest" ]; then
+            if is_alice_owned "$dest"; then
+              return 0
+            fi
+            if [ "$FORCE" = "1" ]; then
+              if [ "$DRY_RUN" = "1" ]; then
+                echo "  would replace non-alice artifact: $rel"
+              else
+                rm -rf "$dest"
+                echo "  replaced non-alice artifact: $rel"
+              fi
+              return 0
+            fi
+            warn "preserved non-alice artifact at desired path: $rel (use --force to replace)"
+            return 1
+          fi
+          return 0
+        }
 
         if [ "$CLEAN_ONLY" = "0" ]; then
           for entry in "''${WRITE_ENTRIES[@]}"; do
@@ -1528,24 +1484,22 @@ let
               warn "skipping invalid path: $target"
               continue
             fi
-            adopted="$(adopt_for "$target")"
             ensure_dir_chain "$(dirname "$target")"
+            take_over_path "$target" || continue
             if [ "$DRY_RUN" = "1" ]; then
               echo "  would write $target"
             else
               if [ "$kind" = "symlink" ]; then
-                ln -sfn "$(readlink "$src")" "$TARGET_DIR/$target"
+                ln -sfn "$src" "$TARGET_DIR/$target"
               else
+                # install through a symlink destination would follow
+                # the link into the read-only store; replace it first
+                if [ -L "$TARGET_DIR/$target" ]; then
+                  rm -f "$TARGET_DIR/$target"
+                fi
                 install -D --mode=0644 "$src" "$TARGET_DIR/$target"
               fi
               echo "  wrote $target"
-            fi
-            NEW_KIND["$target"]="$kind"
-            NEW_ADOPT["$target"]="$adopted"
-            if [ "$kind" = "symlink" ]; then
-              NEW_FP["$target"]="$(readlink "$src")"
-            else
-              NEW_FP["$target"]="sha256:$(sha256sum "$src" | cut -d' ' -f1)"
             fi
           done
 
@@ -1555,237 +1509,117 @@ let
               warn "skipping invalid path: $link"
               continue
             fi
-            adopted="$(adopt_for "$link")"
             ensure_dir_chain "$(dirname "$link")"
+            take_over_path "$link" || continue
             if [ "$DRY_RUN" = "1" ]; then
               echo "  would link $link -> $target"
             else
-              ln -sf "$target" "$TARGET_DIR/$link"
+              ln -sfn "$target" "$TARGET_DIR/$link"
               echo "  linked $link"
             fi
-            NEW_KIND["$link"]="symlink"
-            NEW_ADOPT["$link"]="$adopted"
-            NEW_FP["$link"]="$target"
           done
-
-          carry_over_dirs
         fi
 
-        # --clean-only: derive the deployed set from the desired set and what
-        # currently exists, without writing any included asset.
-        if [ "$CLEAN_ONLY" = "1" ]; then
-          for entry in "''${WRITE_ENTRIES[@]}"; do
-            IFS=$'\t' read -r target src kind <<< "$entry"
-            is_valid_rel "$target" || continue
-            if [ "$kind" = "symlink" ]; then
-              if [ -L "$TARGET_DIR/$target" ]; then
-                NEW_KIND["$target"]="symlink"
-                NEW_FP["$target"]="$(readlink "$TARGET_DIR/$target")"
-                NEW_ADOPT["$target"]="$(adopt_for "$target")"
-              fi
-            elif [ -e "$TARGET_DIR/$target" ] && [ ! -L "$TARGET_DIR/$target" ]; then
-              NEW_KIND["$target"]="file"
-              NEW_FP["$target"]="sha256:$(sha256sum "$TARGET_DIR/$target" | cut -d' ' -f1)"
-              NEW_ADOPT["$target"]="$(adopt_for "$target")"
-            fi
-          done
-
-          for entry in "''${LINK_ENTRIES[@]}"; do
-            IFS=$'\t' read -r link target <<< "$entry"
-            is_valid_rel "$link" || continue
-            if [ -L "$TARGET_DIR/$link" ]; then
-              NEW_KIND["$link"]="symlink"
-              NEW_FP["$link"]="$(readlink "$TARGET_DIR/$link")"
-              NEW_ADOPT["$link"]="$(adopt_for "$link")"
-            fi
-          done
-
-          carry_over_dirs
-        fi
-
-        delete_file_orphan() {
-          local p="$1"
-          local dest="$TARGET_DIR/$p"
-          local adopted="''${OLD_ADOPT[$p]:--}"
-          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then return 0; fi
-          if [ "$adopted" = "A" ] && [ "$FORCE" != "1" ]; then
-            warn "preserved adopted orphan: $p"
-            carry_orphan "$p"
-            return 0
-          fi
-          local cur
-          if [ -L "$dest" ]; then
-            cur="symlink:$(readlink "$dest")"
-          else
-            cur="sha256:$(sha256sum "$dest" | cut -d' ' -f1)"
-          fi
-          if [ "$cur" != "''${OLD_FP[$p]}" ] && [ "$FORCE" != "1" ]; then
-            warn "preserved modified orphan: $p"
-            carry_orphan "$p"
-            return 0
-          fi
-          if [ "$DRY_RUN" = "1" ]; then
-            echo "  would remove $p"
-          else
-            rm -f "$dest"
-            echo "  removed $p"
-          fi
-        }
-
-        delete_link_orphan() {
-          local p="$1"
-          local dest="$TARGET_DIR/$p"
-          local adopted="''${OLD_ADOPT[$p]:--}"
-          if [ ! -L "$dest" ] && [ ! -e "$dest" ]; then return 0; fi
-          if [ "$adopted" = "A" ] && [ "$FORCE" != "1" ]; then
-            warn "preserved adopted orphan: $p"
-            carry_orphan "$p"
-            return 0
-          fi
-          if [ -L "$dest" ]; then
-            if [ "$(readlink "$dest")" != "''${OLD_FP[$p]}" ] && [ "$FORCE" != "1" ]; then
-              warn "preserved modified orphan: $p"
-              carry_orphan "$p"
-              return 0
-            fi
-          elif [ "$FORCE" != "1" ]; then
-            warn "preserved modified orphan: $p (no longer a symlink)"
-            carry_orphan "$p"
-            return 0
-          fi
-          if [ "$DRY_RUN" = "1" ]; then
-            echo "  would remove $p"
-          else
-            rm -f "$dest"
-            echo "  removed $p"
-          fi
-        }
-
-        delete_dir_orphan() {
-          local p="$1"
-          local dest="$TARGET_DIR/$p"
-          [ -d "$dest" ] || return 0
-          if [ "$DRY_RUN" = "1" ]; then
-            echo "  would prune directory $p (if empty)"
-          else
-            if rmdir "$dest" 2>/dev/null; then
-              echo "  pruned directory $p"
-            else
-              echo "  kept non-empty directory $p"
-              carry_orphan "$p"
-            fi
-          fi
-        }
-
-        # Keep a preserved orphan in the new lock, carrying over its
-        # recorded fingerprint and adoption flag: the file is still
-        # deployed, and a later run (with --force, or after cleanup is
-        # re-enabled) must still be able to reconcile it.  Only orphans
-        # actually removed — or already missing — drop out of the lock.
-        carry_orphan() {
-          local p="$1"
-          NEW_KIND["$p"]="''${OLD_KIND[$p]}"
-          NEW_FP["$p"]="''${OLD_FP[$p]}"
-          NEW_ADOPT["$p"]="''${OLD_ADOPT[$p]:--}"
-        }
-
-        # Cleanup is disabled for this run (--no-clean or the module
-        # opt-out): carry every recorded asset that still exists over to
-        # the new lock so the deferral is per-run, not permanent, and a
-        # later run (or `alice clean`) can still reconcile them.
-        carry_all_orphans() {
-          local p
-          for p in "''${!OLD_KIND[@]}"; do
-            if [ -z "''${NEW_KIND[$p]+x}" ]; then
-              if [ -e "$TARGET_DIR/$p" ] || [ -L "$TARGET_DIR/$p" ]; then
-                carry_orphan "$p"
-              fi
-            fi
-          done
-          # Recorded ignore lines for surviving assets are carried by
-          # write_ignore_file, which unions lock-recorded lines whose asset
-          # still exists.
+        # Scan-based cleanup: the deployed set is discovered, not
+        # recorded — every alice-owned symlink in the target is one of
+        # alice's assets.  A few places are never treated as alice's
+        # own even when they resolve into the store: the .git/ and
+        # .alice/ subtrees, and top-level `result` / `result-*` Nix
+        # build-output links.  Orphans are scanned assets absent from
+        # the desired set; only alice-owned symlinks are ever removed,
+        # so user files, directories, and foreign symlinks are safe by
+        # construction, regardless of --force.
+        scan_deployed() {
+          local f rel
+          while IFS= read -r -d ''' f; do
+            rel="''${f#"$TARGET_DIR"/}"
+            case "$rel" in
+              .git|.git/*) continue ;;
+              .alice|.alice/*) continue ;;
+              result|result-*) continue ;;
+            esac
+            is_alice_owned "$f" || continue
+            printf '%s\n' "$rel"
+          done < <(find "$TARGET_DIR" -type l -print0)
         }
 
         cleanup_orphans() {
-          local -a file_orphans=() link_orphans=() dir_orphans=()
-          local p
-          for p in "''${!OLD_KIND[@]}"; do
-            if [ -z "''${NEW_KIND[$p]+x}" ]; then
-              case "''${OLD_KIND[$p]}" in
-                file)    file_orphans+=("$p") ;;
-                symlink) link_orphans+=("$p") ;;
-                dir)     dir_orphans+=("$p") ;;
-              esac
+          local -a orphans=()
+          local p d e relentry empty
+
+          if [ "$NATIVE" = "0" ]; then
+            echo "alice: note: non-native deployment: copied assets cannot be recognized as alice-owned; orphans are left in place — remove them manually"
+            return 0
+          fi
+
+          while IFS= read -r p; do
+            [ -z "$p" ] && continue
+            [ -n "''${DESIRED[$p]+x}" ] && continue
+            orphans+=("$p")
+          done < <(scan_deployed)
+
+          for p in "''${orphans[@]}"; do
+            if [ "$DRY_RUN" = "1" ]; then
+              echo "  would remove $p"
+            else
+              rm -f "$TARGET_DIR/$p"
+              echo "  removed $p"
             fi
           done
 
-          for p in "''${file_orphans[@]}"; do delete_file_orphan "$p"; done
-          for p in "''${link_orphans[@]}"; do delete_link_orphan "$p"; done
-
-          while IFS= read -r entry; do
-            [ -z "$entry" ] && continue
-            delete_dir_orphan "$entry"
-          done < <(for p in "''${dir_orphans[@]}"; do
-                     printf '%s\t%s\n' "''${#p}" "$p"
-                   done | LC_ALL=C sort -rn | cut -f2-)
-        }
-
-        write_lock() {
-          if [ "$RECORD_DEFAULT" = "0" ]; then return 0; fi
-          if [ "$DRY_RUN" = "1" ]; then
-            echo "  would update .alice/workspace.lock"
-            return 0
-          fi
-          mkdir -p "$TARGET_DIR/.alice"
-          local tmp
-          tmp="$(mktemp "$TARGET_DIR/.alice/workspace.lock.XXXXXX")"
-          {
-            printf 'alice-workspace-lock\t1\n'
-            printf 'workspace\t%s\n' "$WS_NAME"
-            for p in "''${!NEW_KIND[@]}"; do
-              printf '%s\t%s\t%s\t%s\n' "''${NEW_KIND[$p]}" "$p" "''${NEW_FP[$p]}" "''${NEW_ADOPT[$p]:--}"
-            done | LC_ALL=C sort
-            for p in "''${!NEW_GI[@]}"; do
-              printf 'gitignore\t%s\t-\t-\n' "$p"
-            done | LC_ALL=C sort
-          } > "$tmp"
-          mv "$tmp" "$LOCK"
-          echo "  updated .alice/workspace.lock"
-        }
-
-        if [ "$RECORD_DEFAULT" = "1" ]; then
-          if [ "$HAVE_LOCK" = "1" ] && [ "$CLEAN_ACTIVE" = "1" ]; then
-            cleanup_orphans
-          elif [ "$HAVE_LOCK" = "1" ]; then
-            echo "alice: cleanup disabled; keeping recorded assets"
-            carry_all_orphans
-          else
-            echo "alice: no lock found; recording baseline (cleanup begins on the next switch)"
-          fi
-        fi
-
-        # Ignore management runs in every mode — provisioning, --clean-only,
-        # and recording-disabled runs all keep alice's assets ignored — and
-        # after cleanup so removed orphans drop out of the line set.
-        if [ "$HAVE_LOCK" = "1" ]; then
-          migrate_root_gitignore
-        fi
-        write_ignore_file
-        set_repo_config
-
-        if [ "$RECORD_DEFAULT" = "1" ]; then
-          write_lock
-        else
-          if [ -f "$LOCK" ]; then
+          if [ "''${#orphans[@]}" -gt 0 ]; then
             if [ "$DRY_RUN" = "1" ]; then
-              echo "  would remove .alice/workspace.lock (recording disabled)"
+              echo "  would remove ''${#orphans[@]} asset(s) from a previous deployment"
             else
-              rm -f "$LOCK"
-              echo "  removed .alice/workspace.lock (recording disabled)"
+              echo "  removed ''${#orphans[@]} asset(s) from a previous deployment"
             fi
           fi
-          warn "workspace.cleanup.record = false: no lock written and cleanup skipped"
+
+          # Bottom-up pruning of directories emptied by the removals
+          # above.  Emptiness is simulated against the removal set so
+          # dry-run reports match the real run; rmdir still guards the
+          # real run (it only ever removes empty directories).  The
+          # target root and .alice/ are never pruned.  Reverse
+          # lexicographic order puts every path before its ancestors.
+          local -A gone=()
+          local -a chain=()
+          for p in "''${orphans[@]}"; do
+            gone["$p"]=1
+            d="$(dirname "$p")"
+            while [ "$d" != "." ] && [ "$d" != "/" ]; do
+              chain+=("$d")
+              d="$(dirname "$d")"
+            done
+          done
+          while IFS= read -r d; do
+            [ -z "$d" ] && continue
+            [ "$d" = ".alice" ] && continue
+            [ -d "$TARGET_DIR/$d" ] || continue
+            empty=1
+            while IFS= read -r -d ''' e; do
+              relentry="''${e#"$TARGET_DIR"/}"
+              if [ -z "''${gone[$relentry]+x}" ]; then
+                empty=0
+                break
+              fi
+            done < <(find "$TARGET_DIR/$d" -mindepth 1 -maxdepth 1 -print0)
+            if [ "$empty" = "1" ]; then
+              if [ "$DRY_RUN" = "1" ]; then
+                echo "  would prune directory $d"
+              else
+                if rmdir "$TARGET_DIR/$d" 2>/dev/null; then
+                  echo "  pruned directory $d"
+                fi
+              fi
+              gone["$d"]=1
+            fi
+          done < <(printf '%s\n' "''${chain[@]}" | LC_ALL=C sort -ru)
+        }
+
+        if [ "$CLEAN_ACTIVE" = "1" ]; then
+          cleanup_orphans
+        else
+          echo "alice: cleanup disabled; keeping assets from a previous deployment"
         fi
 
         echo "Done."

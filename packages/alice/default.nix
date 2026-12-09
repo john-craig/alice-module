@@ -157,9 +157,9 @@ pkgs.writeShellApplication {
                                   the target directory).  The manifest is a plain text
                                   file with one executable name per line.
           --dry-run               Show planned writes, links, and removals; change nothing.
-          --force                 Remove adopted or user-modified orphans that are
-                                  otherwise preserved.
-          --no-clean              Keep orphans; still provision and update the lock.
+          --force                 Replace non-alice artifacts that occupy
+                                  desired paths.
+          --no-clean              Keep orphans; still provision included assets.
           --clean                 Enable cleanup even when the workspace disables it.
       -h, --help                  Show this help message.
 
@@ -170,7 +170,8 @@ pkgs.writeShellApplication {
                                   Defaults to the first key found in the file.
       -s, --system       <sys>    Nix system string (defaults to the running system).
           --dry-run               Show planned removals; change nothing.
-          --force                 Remove adopted or user-modified orphans.
+          --force                 Accepted for compatibility; cleanup only ever
+                                  removes alice-owned symlinks regardless.
       -h, --help                  Show this help message.
 
     Options for add:
@@ -896,8 +897,9 @@ pkgs.writeShellApplication {
         #   { text = "…"; }              — inline content
         #   { source = /nix/store/path; } — copy a file from the Nix store
         #
-        # Set dontIgnore = true to keep a file trackable in git rather than
-        # ignoring it in .alice/.gitignore automatically.
+        # Set dontIgnore = true to keep a file trackable in git (deprecated
+        # no-op: alice no longer maintains an ignore file — decide what to
+        # commit yourself).
         # -----------------------------------------------------------------------
         # workspace.file."README.md" = {
         #   dontIgnore = true;
@@ -1345,8 +1347,9 @@ pkgs.writeShellApplication {
     # cmd_clean — implement `alice clean`
     #
     # Re-evaluate the workspace and run the provisioning script in
-    # --clean-only mode: only assets recorded in .alice/workspace.lock that
-    # the configuration no longer declares are removed.
+    # --clean-only mode: alice-owned symlinks (store-resolving links) that
+    # the configuration no longer declares are removed; user artifacts are
+    # never touched.
     # ---------------------------------------------------------------------------
     cmd_clean() {
       local workspace_file=""
