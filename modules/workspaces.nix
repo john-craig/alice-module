@@ -487,7 +487,7 @@ let
         harnesses = lib.mkOption {
           type        = lib.types.listOf
                           (lib.types.enum (lib.attrNames harnesses));
-          default     = [];
+          default     = [ "bob" ];
           description = ''
             Harnesses that `workspace.agent.*` assets are deployed to.  The
             supported values are every harness in the engine's layout
@@ -1886,12 +1886,21 @@ let
   # ---------------------------------------------------------------------------
   buildWorkspaceConfig = name: configBlock: extraModules:
     let
+      fileImports = if configBlock ? imports then configBlock.imports else [];
+      wsImports = if configBlock ? workspaces && configBlock.workspaces ? ${name} && configBlock.workspaces.${name} ? imports then configBlock.workspaces.${name}.imports else [];
       evaluated = lib.evalModules {
         modules =
           [ workspaceOptions ]
           ++ extraModules
+          ++ fileImports
+          ++ wsImports
           ++ [
-            { config = configBlock; }
+            { config =
+                let
+                  base = removeAttrs configBlock [ "imports" ];
+                in if base ? workspaces && base.workspaces ? ${name} && base.workspaces.${name} ? imports
+                   then base // { workspaces.${name} = removeAttrs base.workspaces.${name} [ "imports" ]; }
+                   else base; }
             # Inject pkgs so extra modules can reference e.g. pkgs.git.
             { _module.args = { inherit pkgs; }; }
           ]

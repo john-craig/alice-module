@@ -78,7 +78,7 @@ let
   # derivation-output context).
   # ---------------------------------------------------------------------------
   buildWorkspaceExpr = pkgs.writeText "alice-build-workspace.nix" ''
-    { workspaceFile, wsName, system, wsNative, wsHarnessesJSON ? "", extraModulesFile ? null, extraConfigFile ? null }:
+    { workspaceFile, wsName, system, wsNative, wsHarnessesJSON ? "" }:
     let
       pkgs   = import <nixpkgs> { inherit system; };
       native = wsNative == "1";
@@ -90,11 +90,8 @@ let
         nativeOverride = native;
         inherit harnessesOverride;
       };
-      extraModules =
-        (if extraModulesFile == null then [] else import extraModulesFile)
-        ++ (if extraConfigFile == null then [] else [ (import extraConfigFile) ]);
     in
-    (engine.mkWorkspaceConfig wsName workspaceFile { inherit extraModules; }).provision pkgs
+    (engine.mkWorkspaceConfig wsName workspaceFile {}).provision pkgs
   '';
 
 in
@@ -105,6 +102,7 @@ pkgs.writeShellApplication {
     pkgs.nix
     pkgs.coreutils
     pkgs.gnugrep
+    pkgs.python3
   ];
 
   text = ''
@@ -539,98 +537,38 @@ pkgs.writeShellApplication {
       ALICE_ADD_MANIFEST_EXPR="(builtins.getFlake \"''${ref_escaped}\").workspaceModules.''${name_path}"
     }
 
-    # Idempotent manifest append: create .alice/extra-modules.nix on first
-    # add as "header + [ entry ]", otherwise insert before the closing ]
-    # after validating it is still a parseable Nix list. Duplicate tuples
-    # (same normalized-ref#name identity) are a no-op with a message.
-    # Writes are guarded to happen only after resolve succeeds.
-    alice_manifest_append() {
-      local manifest_path="$1"
-      local manifest_expr="$2"
-      local canon="$3"
-
-      # Duplicate key: entry canon marker anywhere in the file.
-      if [ -f "$manifest_path" ] && grep -qF "# canon: ''${canon}" "$manifest_path" 2>/dev/null; then
+    # Directly place module import and enable into workspace.nix.
+    # Idempotent via # canon marker. Inserts:
+    #   imports = [ (builtins.getFlake "...").workspaceModules."..." ];
+    #   workspace."...".enable = true;
+    # inside workspaces."<ws_name>" = { ... }.
+    alice_workspace_add() {
+      local ws_file="$1" ws_name="$2" manifest_expr="$3" name_path="$4" canon="$5"
+      if grep -qF "# canon: ''${canon}" "$ws_file" 2>/dev/null; then
         echo "alice: already added (''${canon}) — nothing to do"
         return 0
       fi
-
-      if [ ! -f "$manifest_path" ]; then
-        mkdir -p "$(dirname "$manifest_path")"
-        cat > "$manifest_path" <<ALICE_MANIFEST
-    # Managed by \`alice add\` — local additions to the workspace.
-    # Commit this file so teammates recover the same workspace with \`alice switch\`.
-    # Remote flake refs (including git+ssh://) require network/credentials at switch time,
-    # just like \`init --flake\` re-exports.
-
-    [
-      # canon: ''${canon}
-      ''${manifest_expr}
-    ]
-    ALICE_MANIFEST
-        echo "alice: created ''${manifest_path}"
-        return 0
-      fi
-
-      # Existing manifest: validate it still evaluates as a list before mutating.
-      if ! nix eval --impure --raw --expr "builtins.toString (builtins.length (import ''${manifest_path}))" >/dev/null 2>&1; then
-        echo "alice add: existing manifest at ''${manifest_path} does not evaluate as a Nix list." >&2
-        echo "  Fix or remove the file and re-run." >&2
-        exit 1
-      fi
-
-      # Rewrite by re-emitting the list with an appended element, preserving
-      # existing entries verbatim except for inserting the new one before ].
-      local tmp
-      tmp="$(mktemp)"
-      {
-        # Every line up to but not including the final ] (so comments/header are kept).
-        sed '$d' "$manifest_path"
-        printf '  # canon: %s\n' "$canon"
-        printf '  %s\n' "$manifest_expr"
-        printf ']\n'
-      } > "$tmp"
-      mv "$tmp" "$manifest_path"
-      echo "alice: updated ''${manifest_path}"
-    }
-
-    # Auto-enable the added module: most alice workspaceModules expose
-    # options.workspace.<path>.enable (e.g. alice.mcpServers.*). We write
-    # workspace.<path>.enable = true into .alice/extra-config.nix and feed
-    # it as an extra module. If the module has no such option, the next
-    # switch will fail with a clear unknown-option error — user can delete
-    # the line from extra-config.nix.
-    alice_enable_config_append() {
-      local target="$1" ref="$2" name_path="$3" canon="$4" ref_escaped="$5"
-      local cfg="$target/.alice/extra-config.nix"
-      # Deduplicate by canon marker
-      if [ -f "$cfg" ] && grep -qF "# canon: ''${canon}" "$cfg" 2>/dev/null; then
-        return 0
-      fi
-      if [ ! -f "$cfg" ]; then
-        mkdir -p "$(dirname "$cfg")"
-        cat > "$cfg" <<ALICE_CFG_EOF
-    # Managed by \`alice add\` — auto-enable for added modules.
-    # Commit this file so teammates recover the same workspace with \`alice switch\`.
-    {
-      # canon: ''${canon}
-      workspace.''${name_path}.enable = true;
-    }
-    ALICE_CFG_EOF
-        echo "alice: created ''${cfg} (enabled ''${name_path})"
-        return 0
-      fi
-      # Append to existing: replace closing } with new entry + }
-      local tmp
-      tmp="$(mktemp)"
-      {
-        sed '$d' "$cfg"
-        printf '  # canon: %s\n' "$canon"
-        printf '  workspace.%s.enable = true;\n' "$name_path"
-        printf '}\n'
-      } > "$tmp"
-      mv "$tmp" "$cfg"
-      echo "alice: updated ''${cfg} (enabled ''${name_path})"
+      python3 - "$ws_file" "$ws_name" "$manifest_expr" "$name_path" "$canon" <<'PY'
+    import sys, re, pathlib
+    ws_file, ws_name, expr, name_path, canon = sys.argv[1:6]
+    p = pathlib.Path(ws_file)
+    t = p.read_text()
+    # Find workspaces."<name>" = {  (quoted or unquoted)
+    m = re.search(r'workspaces\.(?:"' + re.escape(ws_name) + r'"|' + re.escape(ws_name) + r')\s*=\s*\{', t)
+    if not m:
+        print(f"alice: could not find workspaces.\"{ws_name}\" block in {ws_file}", file=sys.stderr)
+        sys.exit(1)
+    m2 = re.search(r'workspaces\.(?:"' + re.escape(ws_name) + r'"|' + re.escape(ws_name) + r')\s*=\s*\{', t)
+    if m2:
+        block = f"\n    # canon: {canon}\n    imports = [ {expr} ];\n    workspace.{name_path}.enable = true;\n"
+        t = t[:m2.end()] + block + t[m2.end():]
+    else:
+        t = t.rstrip()
+        if t.endswith('}'):
+            t = t[:-1] + f"  # canon: {canon}\n  imports = [ {expr} ];\n  workspace.{name_path}.enable = true;\n" + "}\n"
+    p.write_text(t)
+    PY
+      echo "alice: updated ''${ws_file} (added ''${canon})"
     }
 
     # Shared build/provision helper used by `switch`/`clean`/`add`.
@@ -641,14 +579,7 @@ pkgs.writeShellApplication {
       local -a extra_prov_args=("$@")
       local extraModulesArg=()
       local cand
-      cand="$(alice_manifest_path_for "$workspace_file" "$target_dir")"
-      if [ -n "$cand" ]; then
-        extraModulesArg=(--arg extraModulesFile "$cand")
-      fi
-      local extraCfg="$target_dir/.alice/extra-config.nix"
-      if [ -f "$extraCfg" ]; then
-        extraModulesArg+=(--arg extraConfigFile "$extraCfg")
-      fi
+      local extraModulesArg=()
 
       echo "alice: building workspace '$ws_name' for $nix_system ..."
       result="$(nix build --impure --no-link --print-out-paths \
@@ -737,7 +668,7 @@ pkgs.writeShellApplication {
       if [ ! -f "$workspace_file" ]; then
         echo "alice: no workspace at $workspace_file — initializing"
         mkdir -p "$(dirname "$workspace_file")"
-        printf '%s\n' '{ pkgs, ... }: { workspaces."my-workspace" = {}; }' > "$workspace_file"
+        printf '%s\n' '{ pkgs, ... }: { workspaces."default" = {}; }' > "$workspace_file"
         mkdir -p "$target_dir/.alice"
       fi
       workspace_file="$(realpath "$workspace_file")"
@@ -769,9 +700,7 @@ pkgs.writeShellApplication {
       # Resolve the ref → manifest expression, before touching disk.
       alice_resolve_add_target "$add_ref"
 
-      local manifest_path="$target_dir/.alice/extra-modules.nix"
-      alice_manifest_append "$manifest_path" "$ALICE_ADD_MANIFEST_EXPR" "$ALICE_ADD_CANON"
-      alice_enable_config_append "$target_dir" "$ALICE_ADD_NORMALIZED_REF" "$ALICE_ADD_NAME_PATH" "$ALICE_ADD_CANON" "$(nix_escape_string "$ALICE_ADD_NORMALIZED_REF")"
+      alice_workspace_add "$workspace_file" "$ws_name" "$ALICE_ADD_MANIFEST_EXPR" "$ALICE_ADD_NAME_PATH" "$ALICE_ADD_CANON"
 
       if [ "$no_switch" -eq 1 ]; then
         echo "alice: --no-switch set — manifest updated, not provisioning."
@@ -947,14 +876,14 @@ pkgs.writeShellApplication {
     # Run `alice switch` from this directory to provision the workspace.
     #
     # Every option below is commented out — uncomment and fill in the sections
-    # you need.  The workspace name ("my-workspace") is used as the key passed
+    # you need.  The workspace name ("default") is used as the key passed
     # to `alice switch --name`; it defaults to the first key found in this file
     # so you do not normally need to pass it explicitly.
 
     { pkgs, utils, ... }:
 
     {
-      workspaces."my-workspace" = {
+      workspaces."default" = {
 
         # -----------------------------------------------------------------------
         # workspace.file
@@ -973,7 +902,7 @@ pkgs.writeShellApplication {
         # workspace.file."README.md" = {
         #   dontIgnore = true;
         #   text = '''
-        #     # my-workspace
+        #     # default
         #
         #     This directory was provisioned by Alice.
         #   ''';
@@ -1141,7 +1070,7 @@ pkgs.writeShellApplication {
     #   };
     # in
     # {
-    #   workspaces."my-workspace" = {
+    #   workspaces."default" = {
     #     workspace.bob.skills."UpstreamSkill.md" = {
     #       source = utils.repo my-skills-repo "skills/UpstreamSkill.md";
     #     };
