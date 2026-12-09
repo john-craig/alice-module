@@ -125,6 +125,7 @@ pkgs.writeShellApplication {
       init          Create a .alice/workspace.nix starter file in a directory.
       switch        Evaluate a workspace.nix file and provision a target directory.
       clean         Remove assets the current configuration no longer includes.
+      add           Extend the workspace with a workspaceModule from a flake.
 
     Options for init:
       -t, --target  <dir>    Directory to initialise (defaults to current directory).
