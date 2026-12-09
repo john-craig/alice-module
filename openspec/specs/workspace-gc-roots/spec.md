@@ -10,24 +10,27 @@ and degradation behavior that never gets in the way of provisioning.
 
 ### Requirement: GC root registration
 
-The provisioning engine SHALL register an indirect garbage-collector root
-at `<target>/.alice/gcroot` as a symlink to the provisioning script's own
-Nix store output, on every run that modifies the target — provisioning and
-`--clean-only` — before any asset is written.  Registering that output
-protects its transitive closure, which contains the store dependencies of
-everything alice deploys: package links in `.local/bin/`, MCP server
-command paths written into generated configuration files, and
-`source`-based file content.  Each run SHALL re-point the root at the
-current output, so dependencies dropped by a configuration change become
-collectible again.  The root is derived state: it SHALL NOT be recorded as
-a lock entry.
+The provisioning engine SHALL register an indirect garbage-collector
+root for the provisioning script's own Nix store output, on every run
+that modifies a target — provisioning and `--clean-only` — before any
+asset is written, in a single global alice-owned GC-root profile located
+outside any provisioned target.  Registering that output protects its
+transitive closure, which contains the store dependencies of everything
+alice deploys: package links in `.local/bin/`, MCP server command paths,
+and symlinked file content.  Each profile entry SHALL be keyed
+deterministically by the target directory's resolved path and the
+workspace name, so re-provisioning the same target re-points its
+existing entry, and dependencies dropped by a configuration change
+become collectible again.  A run SHALL NOT create any root, symlink, or
+state file inside the target directory for GC purposes.
 
 #### Scenario: Provisioning registers the root
 
 - **WHEN** the engine provisions a target and a usable `nix-store` is
   available
-- **THEN** `<target>/.alice/gcroot` is a symlink to the provisioning
-  script's store output
+- **THEN** the global alice GC-root profile contains an entry for that
+  target and workspace, pointing at the provisioning script's store
+  output
 - **AND** the run registers it as an indirect root with the collector
 - **AND** the run reports the registration
 
@@ -35,40 +38,58 @@ a lock entry.
 
 - **WHEN** a target deployed by configuration A is switched to
   configuration B, whose provisioning script has a different store output
-- **THEN** `<target>/.alice/gcroot` points at configuration B's output
+- **THEN** the profile entry for that target points at configuration B's
+  output
 - **AND** store paths that only configuration A's closure contained are
-  no longer rooted by this target
+  no longer rooted by that entry
 
 #### Scenario: Clean-only maintains the root
 
 - **WHEN** the engine runs with `--clean-only`
-- **THEN** the root is registered and re-pointed exactly as in a
-  provisioning run
+- **THEN** the profile entry is registered and re-pointed exactly as in
+  a provisioning run
 
 #### Scenario: The root is not lock state
 
-- **WHEN** a run completes and the lock is inspected
-- **THEN** the lock contains no entry for `.alice/gcroot`
+- **WHEN** a run completes and the target's `.alice/` directory is
+  inspected
+- **THEN** it contains no GC-root symlink, registration state, or lock
+  entry of any kind
 
 ### Requirement: Self-cleaning lifecycle
 
-The root SHALL live inside the target directory so its lifecycle follows
-the target's: no central registry of alice roots is maintained.
+The profile SHALL be the single registry of alice's roots: every
+workspace alice has deployed has exactly one entry in the global
+profile.  Each entry SHALL encode the target directory and workspace
+name it belongs to.  During profile maintenance on any run, alice SHALL
+remove entries whose recorded target directory no longer exists, and
+entries recorded for a target that a different workspace now owns — a
+target is owned by exactly one workspace at a time — releasing those
+workspaces' store dependencies for collection.
 
 #### Scenario: Deleting the target releases the dependencies
 
-- **WHEN** the user deletes a provisioned target directory
-- **THEN** the collector registration becomes unresolvable and is
-  ignored by future collections, allowing the workspace's store
-  dependencies to be reclaimed
+- **WHEN** the user deletes a provisioned target directory and any later
+  alice run performs profile maintenance
+- **THEN** the entry for the deleted target is removed from the profile
+- **AND** the workspace's store dependencies become collectible
+
+#### Scenario: Switching workspaces supersedes the old entry
+
+- **WHEN** a target deployed by workspace A is switched to workspace B
+  (a different workspace name) and a registering run performs profile
+  maintenance
+- **THEN** workspace A's entry for that target is removed from the
+  profile and exactly one entry — workspace B's — remains for the target
+- **AND** store paths that only workspace A's closure contained are no
+  longer rooted
 
 #### Scenario: Moving the target requires one re-run
 
 - **WHEN** the user moves a provisioned target directory to a new path
-- **THEN** the registration still points at the old, now-missing path and
-  is ignored by the collector, so protection is lost until the next run
-- **AND** the next run against the moved target registers the root at the
-  new location, restoring protection
+- **THEN** the stale entry for the old path is pruned on the next
+  profile maintenance, and the next run against the new path registers a
+  fresh entry, restoring protection
 
 ### Requirement: Registration is skipped outside the store
 
@@ -89,7 +110,7 @@ informational note and proceed normally.
 
 Registration SHALL be best-effort and never fail a run.  When no usable
 `nix-store` can be found, the run SHALL print an informational note and
-continue without creating `<target>/.alice/gcroot`.  When a registration
+continue without modifying the global profile.  When a registration
 attempt fails, the run SHALL print a warning naming the failure and
 continue.
 
@@ -98,7 +119,7 @@ continue.
 - **WHEN** the engine runs in an environment where `nix-store` cannot be
   found (for example a hermetic check sandbox)
 - **THEN** the run prints an informational note and completes successfully
-- **AND** `<target>/.alice/gcroot` is not created
+- **AND** the global profile is unchanged
 
 #### Scenario: Registration failure
 
@@ -110,29 +131,12 @@ continue.
 ### Requirement: Dry-run reports without acting
 
 A `--dry-run` run SHALL report the registration it would perform and
-change nothing: no root symlink is created and no collector registration
-happens.
+change nothing: no profile entry is created or re-pointed and no
+collector registration happens.
 
 #### Scenario: Dry-run
 
 - **WHEN** the engine runs with `--dry-run` against a target
 - **THEN** the output reports the would-be registration
-- **AND** `<target>/.alice/gcroot` is not created
+- **AND** the global profile is unchanged
 - **AND** no collector registration is performed
-
-### Requirement: Ignore-file integration
-
-The run SHALL list `.alice/gcroot` in `.alice/.gitignore` exactly when the
-root exists after the run, and SHALL NOT list it when registration was
-skipped or failed.
-
-#### Scenario: Line present with the root
-
-- **WHEN** a run completes with the root registered
-- **THEN** `.alice/.gitignore` contains a `.alice/gcroot` line
-
-#### Scenario: Line absent without the root
-
-- **WHEN** a run completes without the root (registration skipped or
-  failed)
-- **THEN** `.alice/.gitignore` contains no `.alice/gcroot` line
