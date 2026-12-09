@@ -78,7 +78,7 @@ let
   # derivation-output context).
   # ---------------------------------------------------------------------------
   buildWorkspaceExpr = pkgs.writeText "alice-build-workspace.nix" ''
-    { workspaceFile, wsName, system, wsNative, wsHarnessesJSON ? "" }:
+    { workspaceFile, wsName, system, wsNative, wsHarnessesJSON ? "", extraModulesFile ? null }:
     let
       pkgs   = import <nixpkgs> { inherit system; };
       native = wsNative == "1";
@@ -90,8 +90,10 @@ let
         nativeOverride = native;
         inherit harnessesOverride;
       };
+      extraModules =
+        if extraModulesFile == null then [] else import extraModulesFile;
     in
-    engine.mkWorkspace wsName workspaceFile
+    (engine.mkWorkspaceConfig wsName workspaceFile { inherit extraModules; }).provision pkgs
   '';
 
 in
@@ -169,6 +171,30 @@ pkgs.writeShellApplication {
       -s, --system       <sys>    Nix system string (defaults to the running system).
           --dry-run               Show planned removals; change nothing.
           --force                 Remove adopted or user-modified orphans.
+      -h, --help                  Show this help message.
+
+    Options for add:
+      <flake-ref>[#<module>]      Flake URI or local directory whose
+                                  workspaceModules output supplies the
+                                  module. Optional #<module> selects a
+                                  key; with a single module it may be
+                                  omitted, with multiple it is required.
+      -f, --file         <file>   Path to workspace.nix (default: .alice/workspace.nix).
+      -t, --target       <dir>    Target directory to provision (default: current directory).
+      -n, --name         <name>   Workspace name key inside the file
+                                  (forwarded to the follow-on switch).
+      -s, --system       <sys>    Nix system string (forwarded to switch).
+          --native                Forwarded to switch.
+          --no-native             Forwarded to switch.
+          --harness <name>        Forwarded to switch (repeatable).
+          --host-binaries <file>  Forwarded to switch.
+          --dry-run               Forwarded to switch; still writes the manifest
+                                  unless combined with --no-switch.
+          --force                 Forwarded to switch.
+          --no-clean              Forwarded to switch.
+          --clean                 Forwarded to switch.
+          --no-switch             Only update .alice/extra-modules.nix; do not
+                                  provision.
       -h, --help                  Show this help message.
 
     Examples:
@@ -368,6 +394,435 @@ pkgs.writeShellApplication {
       # in customized.configBlock // { extraModules = customized.extraModules; };
     }
     WORKSPACE_NIX_FROM_FLAKE
+    }
+
+    # ---------------------------------------------------------------------------
+    # Shared helpers for `alice add` / manifest-aware `switch`
+    # ---------------------------------------------------------------------------
+
+    # Resolve an absolute path for .alice/extra-modules.nix given a
+    # workspace.nix file and a target dir already resolved to realpaths above.
+    # Echoes the candidate path if the manifest exists, empty line otherwise.
+    alice_manifest_path_for() {
+      local workspace_file="$1"
+      local target_dir="$2"
+      # Mirrors the CLI convention: the manifest lives beside the
+      # provisioned target (i.e. <target>/.alice/extra-modules.nix)
+      # regardless of where --file points.
+      local cand="$target_dir/.alice/extra-modules.nix"
+      if [ -f "$cand" ]; then printf '%s' "$cand"; fi
+    }
+
+    # Split <flake-ref>[#<module>] into (flake_part, module_part).
+    # Flake URIs may themselves carry query params and a '#', so the
+    # conventional fragment boundary inside Nix is the *last* '#'.
+    # Prints two lines: the flake portion and the module portion (empty if
+    # absent). Caller is responsible for normalize/escape.
+    alice_split_flake_fragment() {
+      local raw="$1" flake_part module_part
+      if [[ "$raw" == *"#"* ]]; then
+        flake_part="''${raw%#*}"
+        module_part="''${raw##*#}"
+      else
+        flake_part="$raw"
+        module_part=""
+      fi
+      if [ -z "$flake_part" ]; then
+        echo "alice add: empty flake reference before '#': $raw" >&2
+        exit 1
+      fi
+      printf '%s\n%s\n' "$flake_part" "$module_part"
+    }
+
+    # Probe the flake's workspaceModules output via `nix eval --impure`:
+    # echoes newline-separated available keys (empty if no output).
+    # Exits non-zero if the flake cannot be evaluated at all.
+    alice_list_flake_workspace_modules() {
+      local ref_escaped="$1"
+      nix eval --impure --raw --expr \
+        "let m = ((builtins.getFlake \"''${ref_escaped}\").workspaceModules or {}); in builtins.concatStringsSep \"\\n\" (builtins.attrNames m)"
+    }
+
+    # Resolve (<flake-ref>[#<module>] string, requested module or "") into the
+    # manifest entry text for .alice/extra-modules.nix (one list element)
+    # and the tuple's canonical identity used for duplicate detection.
+    # Sets globals (shellcheck: caller consumes these):
+    #   ALICE_ADD_MANIFEST_EXPR    - "(builtins.getFlake \"…\").workspaceModules.\"name\""
+    #   ALICE_ADD_CANON            - "<normalized-ref>#<name>" (identity)
+    #   ALICE_ADD_MODULE_NAME      - "<name>"
+    #   ALICE_ADD_NORMALIZED_REF   - normalized ref (without fragment)
+    alice_resolve_add_target() {
+      local raw_ref="$1"  # may carry #module
+      local split flake_part module_part
+      split="$(alice_split_flake_fragment "$raw_ref")"
+      flake_part="$(printf '%s' "$split" | sed -n '1p')"
+      module_part="$(printf '%s' "$split" | sed -n '2p')"
+
+      local ref ref_escaped
+      ref="$(normalize_flake_ref "$flake_part")"
+      ref_escaped="$(nix_escape_string "$ref")"
+
+      echo "alice: looking up workspaceModules in ''${ref} ..."
+
+      local names
+      if ! names="$(alice_list_flake_workspace_modules "$ref_escaped" 2>/dev/null)"; then
+        echo "alice add: could not evaluate flake reference: ''${raw_ref}" >&2
+        echo "  Check the reference, and that the nix-command and flakes" >&2
+        echo "  experimental features are enabled." >&2
+        exit 1
+      fi
+
+      local -a available=()
+      local line
+      while IFS= read -r line; do
+        if [ -n "$line" ]; then available+=("$line"); fi
+      done <<< "$names"
+
+      if [ "''${#available[@]}" -eq 0 ]; then
+        echo "alice add: flake ''${ref} does not expose any modules under a" >&2
+        echo "  workspaceModules output." >&2
+        echo "  The publishing flake must expose modules as workspaceModules.<name>." >&2
+        exit 1
+      fi
+
+      local name="$module_part"
+      if [ -z "$name" ]; then
+        if [ "''${#available[@]}" -eq 1 ]; then
+          name="''${available[0]}"
+          echo "alice: flake exposes a single workspaceModule: ''${name}"
+        else
+          echo "alice add: flake ''${ref} exposes multiple workspaceModules — pass #<name> to select one:" >&2
+          printf '  %s\n' "''${available[@]}" >&2
+          exit 1
+        fi
+      else
+        local found=0
+        for line in "''${available[@]}"; do
+          if [ "$line" = "$name" ]; then found=1; break; fi
+        done
+        if [ "$found" -eq 0 ]; then
+          echo "alice add: workspaceModule ''${name} not found in flake ''${ref}." >&2
+          echo "  Available workspaceModules:" >&2
+          printf '  %s\n' "''${available[@]}" >&2
+          exit 1
+        fi
+      fi
+
+      local name_escaped
+      name_escaped="$(nix_escape_string "$name")"
+      # shellcheck disable=SC2034
+      ALICE_ADD_NORMALIZED_REF="$ref"
+      # shellcheck disable=SC2034
+      ALICE_ADD_MODULE_NAME="$name"
+      ALICE_ADD_CANON="''${ref}#''${name}"
+      ALICE_ADD_MANIFEST_EXPR="(builtins.getFlake \"''${ref_escaped}\").workspaceModules.\"''${name_escaped}\""
+    }
+
+    # Idempotent manifest append: create .alice/extra-modules.nix on first
+    # add as "header + [ entry ]", otherwise insert before the closing ]
+    # after validating it is still a parseable Nix list. Duplicate tuples
+    # (same normalized-ref#name identity) are a no-op with a message.
+    # Writes are guarded to happen only after resolve succeeds.
+    alice_manifest_append() {
+      local manifest_path="$1"
+      local manifest_expr="$2"
+      local canon="$3"
+
+      # Duplicate key: entry canon marker anywhere in the file.
+      if [ -f "$manifest_path" ] && grep -qF "# canon: ''${canon}" "$manifest_path" 2>/dev/null; then
+        echo "alice: already added (''${canon}) — nothing to do"
+        return 0
+      fi
+
+      if [ ! -f "$manifest_path" ]; then
+        mkdir -p "$(dirname "$manifest_path")"
+        cat > "$manifest_path" <<ALICE_MANIFEST
+    # Managed by \`alice add\` — local additions to the workspace.
+    # Commit this file so teammates recover the same workspace with \`alice switch\`.
+    # Remote flake refs (including git+ssh://) require network/credentials at switch time,
+    # just like \`init --flake\` re-exports.
+
+    [
+      # canon: ''${canon}
+      ''${manifest_expr}
+    ]
+    ALICE_MANIFEST
+        echo "alice: created ''${manifest_path}"
+        return 0
+      fi
+
+      # Existing manifest: validate it still evaluates as a list before mutating.
+      if ! nix eval --impure --raw --expr "builtins.toString (builtins.length (import ''${manifest_path}))" >/dev/null 2>&1; then
+        echo "alice add: existing manifest at ''${manifest_path} does not evaluate as a Nix list." >&2
+        echo "  Fix or remove the file and re-run." >&2
+        exit 1
+      fi
+
+      # Rewrite by re-emitting the list with an appended element, preserving
+      # existing entries verbatim except for inserting the new one before ].
+      local tmp
+      tmp="$(mktemp)"
+      {
+        # Every line up to but not including the final ] (so comments/header are kept).
+        sed '$d' "$manifest_path"
+        printf '  # canon: %s\n' "$canon"
+        printf '  %s\n' "$manifest_expr"
+        printf ']\n'
+      } > "$tmp"
+      mv "$tmp" "$manifest_path"
+      echo "alice: updated ''${manifest_path}"
+    }
+
+    # Shared build/provision helper used by `switch`/`clean`/`add`.
+    # Expects globals: workspace_file, target_dir, ws_name, nix_system,
+    # ws_native_resolved, ws_harnesses_json already populated, plus
+    # an extra flag array from the caller for the provisioning script.
+    alice_build_and_provision() {
+      local -a extra_prov_args=("$@")
+      local extraModulesArg=()
+      local cand
+      cand="$(alice_manifest_path_for "$workspace_file" "$target_dir")"
+      if [ -n "$cand" ]; then
+        extraModulesArg=(--arg extraModulesFile "$cand")
+      fi
+
+      echo "alice: building workspace '$ws_name' for $nix_system ..."
+      result="$(nix build --impure --no-link --print-out-paths \
+        --arg    workspaceFile "$workspace_file" \
+        --argstr wsName        "$ws_name" \
+        --argstr system        "$nix_system" \
+        --argstr wsNative      "$ws_native_resolved" \
+        --argstr wsHarnessesJSON "$ws_harnesses_json" \
+        "''${extraModulesArg[@]}" \
+        -f "$BUILD_WORKSPACE_NIX")"
+
+      local -a prov_args=()
+      prov_args+=("''${extra_prov_args[@]}")
+
+      echo "alice: provisioning '$target_dir' ..."
+      "$result/bin/workspace-$ws_name" "''${prov_args[@]}" "$target_dir"
+      echo "alice: done."
+    }
+
+    # ---------------------------------------------------------------------------
+    # cmd_add — implement `alice add <flake-ref>[#<module>]`
+    # ---------------------------------------------------------------------------
+    cmd_add() {
+      local workspace_file=""
+      local target_dir=""
+      local ws_name=""
+      local nix_system=""
+      local ws_native=""
+      local -a ws_harnesses=()
+      local host_binaries_file=""
+      local dry_run=0
+      local force=0
+      local no_clean=0
+      local clean_flag=0
+      local no_switch=0
+      local add_ref=""
+
+      while [ "$#" -gt 0 ]; do
+        case "$1" in
+          -f|--file)         workspace_file="$2";    shift 2 ;;
+          -t|--target)       target_dir="$2";        shift 2 ;;
+          -n|--name)         ws_name="$2";           shift 2 ;;
+          -s|--system)       nix_system="$2";        shift 2 ;;
+          --native)          ws_native="1";          shift   ;;
+          --no-native)       ws_native="0";          shift   ;;
+          --harness)         ws_harnesses+=("$2");   shift 2 ;;
+          --host-binaries)   host_binaries_file="$2"; shift 2 ;;
+          --dry-run)         dry_run=1;              shift   ;;
+          --force)           force=1;                shift   ;;
+          --no-clean)        no_clean=1;             shift   ;;
+          --clean)           clean_flag=1;           shift   ;;
+          --no-switch)       no_switch=1;            shift   ;;
+          -h|--help)         usage; exit 0 ;;
+          --)                shift; if [ "$#" -gt 0 ]; then add_ref="$1"; shift; fi; break ;;
+          -*)                echo "alice add: unknown option: $1" >&2; usage >&2; exit 1 ;;
+          *)
+            if [ -z "$add_ref" ]; then add_ref="$1"; shift
+            else echo "alice add: unexpected argument: $1" >&2; usage >&2; exit 1; fi
+            ;;
+        esac
+      done
+
+      # Trailing positional after --.
+      if [ -z "$add_ref" ] && [ "$#" -gt 0 ]; then add_ref="$1"; shift; fi
+      if [ "$#" -gt 0 ]; then
+        echo "alice add: unexpected argument: $1" >&2; usage >&2; exit 1
+      fi
+
+      if [ -z "$add_ref" ]; then
+        echo "alice add: missing <flake-ref>[#<module>] argument" >&2
+        usage >&2
+        exit 1
+      fi
+
+      if [ -z "$workspace_file" ]; then workspace_file=".alice/workspace.nix"; fi
+      if [ -z "$target_dir" ]; then target_dir="."; fi
+
+      workspace_file="$(realpath "$workspace_file")"
+      if [ ! -f "$workspace_file" ]; then
+        echo "alice add: workspace file not found: $workspace_file" >&2
+        exit 1
+      fi
+      if [ ! -d "$target_dir" ]; then
+        echo "alice add: target directory does not exist: $target_dir" >&2
+        exit 1
+      fi
+      target_dir="$(realpath "$target_dir")"
+
+      # Validate target workspace and resolve its name before mutating anything.
+      if [ -z "$ws_name" ]; then
+        ws_name="$(nix eval --impure --raw --expr "
+          let
+            pkgs = import <nixpkgs> {};
+            mod  = import $workspace_file {
+              inherit pkgs;
+              utils      = { root = p: p; repo = _: p: p; };
+              workspaces = {};
+            };
+          in
+          builtins.head (builtins.attrNames mod.workspaces)
+        " 2>/dev/null)" || true
+        if [ -z "$ws_name" ]; then
+          echo "alice add: could not auto-detect workspace name from $workspace_file" >&2
+          echo "           Pass --name <name> explicitly." >&2
+          exit 1
+        fi
+        echo "alice: detected workspace name '$ws_name'"
+      fi
+      if [ -z "$nix_system" ]; then
+        nix_system="$(nix eval --impure --raw --expr 'builtins.currentSystem')"
+      fi
+
+      # Resolve the ref → manifest expression, before touching disk.
+      alice_resolve_add_target "$add_ref"
+
+      local manifest_path="$target_dir/.alice/extra-modules.nix"
+      alice_manifest_append "$manifest_path" "$ALICE_ADD_MANIFEST_EXPR" "$ALICE_ADD_CANON"
+
+      if [ "$no_switch" -eq 1 ]; then
+        echo "alice: --no-switch set — manifest updated, not provisioning."
+        return 0
+      fi
+
+      # Resolve switch-time overrides (reuse switch semantics).
+      local ws_native_resolved
+      if [ -n "$ws_native" ]; then
+        ws_native_resolved="$ws_native"
+      else
+        ws_native_resolved="$(nix eval --impure --raw --expr "
+          let
+            pkgs = import <nixpkgs> {};
+            mod  = import $workspace_file {
+              inherit pkgs;
+              utils      = { root = p: p; repo = _: p: p; };
+              workspaces = {};
+            };
+            ws = mod.workspaces.\"$ws_name\" or {};
+            native = (ws.workspace or {}).native or true;
+          in
+          if native then \"1\" else \"0\"
+        " 2>/dev/null)" || true
+        if [ -z "$ws_native_resolved" ]; then ws_native_resolved="1"; fi
+      fi
+
+      # Harness overrides + host-binaries validation (mirrors cmd_switch).
+      local -a supported_harnesses=(bob claude opencode)
+      local -a harness_list=()
+      local -A harness_seen=()
+      local harness
+      for harness in "''${ws_harnesses[@]}"; do
+        if ! printf '%s\n' "''${supported_harnesses[@]}" | grep -qxF "$harness"; then
+          echo "alice add: unsupported harness: $harness" >&2
+          echo "           supported: ''${supported_harnesses[*]}" >&2
+          exit 1
+        fi
+        if [ -z "''${harness_seen[$harness]+x}" ]; then
+          harness_seen["$harness"]=1
+          harness_list+=("$harness")
+        fi
+      done
+      local ws_harnesses_json=""
+      if [ "''${#harness_list[@]}" -gt 0 ]; then
+        ws_harnesses_json="["
+        local first=1
+        for harness in "''${harness_list[@]}"; do
+          if [ "$first" = 1 ]; then first=0; else ws_harnesses_json+=","; fi
+          ws_harnesses_json+="\"$harness\""
+        done
+        ws_harnesses_json+="]"
+        echo "alice: harnesses overridden to: ''${harness_list[*]}"
+      fi
+
+      if [ "$ws_native_resolved" = "0" ]; then
+        local manifest_path_hb
+        if [ -n "$host_binaries_file" ]; then manifest_path_hb="$host_binaries_file"
+        else manifest_path_hb="$target_dir/.alice/host-binaries"; fi
+        local assert_binaries_json
+        assert_binaries_json="$(nix eval --impure --json --expr "
+          let
+            pkgs = import <nixpkgs> {};
+            mod  = import $workspace_file {
+              inherit pkgs;
+              utils      = { root = p: p; repo = _: p: p; };
+              workspaces = {};
+            };
+            ws = mod.workspaces.\"$ws_name\" or {};
+          in
+          (ws.workspace or {}).assertHostBinaries or []
+        " 2>/dev/null)" || assert_binaries_json="[]"
+        if [ "$assert_binaries_json" != "[]" ] && [ -n "$assert_binaries_json" ]; then
+          if [ ! -f "$manifest_path_hb" ]; then
+            echo "alice add: host binaries manifest not found: $manifest_path_hb" >&2
+            exit 1
+          fi
+          local assert_binaries_list
+          assert_binaries_list="$(nix eval --impure --raw --expr "
+            let
+              pkgs = import <nixpkgs> {};
+              mod  = import $workspace_file {
+                inherit pkgs;
+                utils      = { root = p: p; repo = _: p: p; };
+                workspaces = {};
+              };
+              ws = mod.workspaces.\"$ws_name\" or {};
+              bins = (ws.workspace or {}).assertHostBinaries or [];
+            in
+            pkgs.lib.concatStringsSep \"\n\" bins
+          " 2>/dev/null)" || assert_binaries_list=""
+          local missing_binaries=""
+          while IFS= read -r bin_name; do
+            [ -z "$bin_name" ] && continue
+            if ! grep -qxF "$bin_name" "$manifest_path_hb"; then
+              missing_binaries="$missing_binaries $bin_name"
+            fi
+          done <<< "$assert_binaries_list"
+          if [ -n "$missing_binaries" ]; then
+            echo "alice add: missing host binaries in $manifest_path_hb:$missing_binaries" >&2
+            exit 1
+          fi
+        fi
+      fi
+
+      local -a prov_args=()
+      [ "$dry_run" = 1 ]    && prov_args+=(--dry-run)
+      [ "$force" = 1 ]      && prov_args+=(--force)
+      [ "$no_clean" = 1 ]   && prov_args+=(--no-clean)
+      [ "$clean_flag" = 1 ] && prov_args+=(--clean)
+
+      # Provisioning reads the manifest we just wrote.
+      local workspace_file_bak="$workspace_file"
+      local target_dir_bak="$target_dir"
+      local ws_name_bak="$ws_name"
+      local nix_system_bak="$nix_system"
+      workspace_file="$workspace_file_bak"
+      target_dir="$target_dir_bak"
+      ws_name="$ws_name_bak"
+      nix_system="$nix_system_bak"
+      alice_build_and_provision "''${prov_args[@]}"
     }
 
     # ---------------------------------------------------------------------------
@@ -878,29 +1333,13 @@ pkgs.writeShellApplication {
         echo "alice: harnesses overridden to: ''${harness_list[*]}"
       fi
 
-      echo "alice: building workspace '$ws_name' for $nix_system ..."
-
-      # Build the workspace provisioning derivation.
-      # alice-build-workspace.nix is a function — nix build -f applies it
-      # automatically via --arg / --argstr, keeping all variable data out of
-      # Nix expression strings.
-      result="$(nix build --impure --no-link --print-out-paths \
-        --arg    workspaceFile "$workspace_file" \
-        --argstr wsName        "$ws_name" \
-        --argstr system        "$nix_system" \
-        --argstr wsNative      "$ws_native_resolved" \
-        --argstr wsHarnessesJSON "$ws_harnesses_json" \
-        -f "$BUILD_WORKSPACE_NIX")"
-
       local -a prov_args=()
       [ "$dry_run" = 1 ]    && prov_args+=(--dry-run)
       [ "$force" = 1 ]      && prov_args+=(--force)
       [ "$no_clean" = 1 ]   && prov_args+=(--no-clean)
       [ "$clean_flag" = 1 ] && prov_args+=(--clean)
 
-      echo "alice: provisioning '$target_dir' ..."
-      "$result/bin/workspace-$ws_name" "''${prov_args[@]}" "$target_dir"
-      echo "alice: done."
+      alice_build_and_provision "''${prov_args[@]}"
     }
 
     # ---------------------------------------------------------------------------
@@ -993,21 +1432,13 @@ pkgs.writeShellApplication {
         ws_native_resolved="1"
       fi
 
-      echo "alice: building workspace '$ws_name' for $nix_system ..."
-      result="$(nix build --impure --no-link --print-out-paths \
-        --arg    workspaceFile "$workspace_file" \
-        --argstr wsName        "$ws_name" \
-        --argstr system        "$nix_system" \
-        --argstr wsNative      "$ws_native_resolved" \
-        -f "$BUILD_WORKSPACE_NIX")"
+      local ws_harnesses_json=""
 
       local -a clean_args=(--clean-only)
       [ "$dry_run" = 1 ] && clean_args+=(--dry-run)
       [ "$force" = 1 ]   && clean_args+=(--force)
 
-      echo "alice: cleaning '$target_dir' ..."
-      "$result/bin/workspace-$ws_name" "''${clean_args[@]}" "$target_dir"
-      echo "alice: done."
+      alice_build_and_provision "''${clean_args[@]}"
     }
 
     # ---------------------------------------------------------------------------
@@ -1025,6 +1456,7 @@ pkgs.writeShellApplication {
       init)      cmd_init   "$@" ;;
       switch)    cmd_switch "$@" ;;
       clean)     cmd_clean  "$@" ;;
+      add)       cmd_add    "$@" ;;
       -h|--help) usage; exit 0 ;;
       *)
         echo "alice: unknown subcommand: $subcommand" >&2

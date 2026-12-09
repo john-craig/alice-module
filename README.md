@@ -247,6 +247,32 @@ tree are left as they are.
   existing one: provisioning becomes purely additive again and nothing is
   ever cleaned up.
 
+**`alice add`.**  To extend an existing workspace with a published `workspaceModule` from a flake, without hand-editing `workspace.nix`:
+
+```bash
+# Add a single module (the flake exposes exactly one workspaceModule):
+alice add path:/path/to/upstream-flake
+
+# Select by name when the flake publishes several:
+alice add path:/path/to/upstream-flake#my-module
+alice add github:example/upstream-flake#my-module
+
+# Only update the manifest; do not provision yet (useful for batch adds):
+alice add --no-switch path:/path/to/upstream-flake#my-module
+```
+
+`alice add` validates the flake and the requested module via `nix eval --impure`
+before touching any state. On success it appends the module to the
+alice-owned manifest at `.alice/extra-modules.nix` (created on the first
+`add` alongside `.alice/workspace.nix`) and then provisions the target — the
+same build + deploy flow as `alice switch`, so `--harness`/`--native` overrides
+and `--dry-run`/`--force` continue to apply. Pass `--no-switch` to skip the
+provisioning step and only update the manifest. The manifest is intended to be
+committed: a fresh clone recovers the same workspace with a single
+`alice switch`, and remote flake refs (including `git+ssh://`) require
+network and credentials at both `add` and `switch` time, just like
+`init --flake` re-exports.
+
 **`alice clean`.**  To reconcile a target without re-provisioning it, use:
 
 ```bash
