@@ -590,6 +590,60 @@ A built-in example that shows how to override and extend
 `workspace-sample-workspace` without forking it (see
 [Overriding and extending a workspace](#overriding-and-extending-a-workspace)).
 
+### `lib.mkCredentialedMcpServer pkgs { mcpServer, credentialHelper, … }`
+
+Wraps a stdio MCP server declaration so its secrets are resolved from a
+helper command (1Password's `op read` by default) at server start time,
+instead of being baked as literal strings into the rendered harness config
+files.
+
+```nix
+# inside a workspace module that receives aliceLib via _module.args
+{ pkgs, aliceLib, ... }:
+{
+  workspace.agent.mcpServers."patent-mcp-server" = aliceLib.mkCredentialedMcpServer {
+    mcpServer = {
+      command     = "${patentMcpServerLaunch}";
+      env         = { LOG_LEVEL = "info"; };
+      alwaysAllow = [ "search" ];
+    };
+    credentialHelper = {
+      helperCommand = "op read";
+      credentials = [
+        { name = "USPTO_API_KEY"; identifier = "op://Patents/USPTO/credential"; }
+      ];
+    };
+  };
+}
+```
+
+Downstream flakes that don't go through `aliceLib` can call the same function
+curried over a `pkgs` set:
+
+```nix
+aliceLib.mkCredentialedMcpServer pkgs { mcpServer = { … }; credentialHelper = { … }; }
+# via flake output: inputs.alice-module.lib.mkCredentialedMcpServer pkgs { … }
+```
+
+| Argument | Required | Meaning |
+|---|---|---|
+| `mcpServer` | yes | Stdio server entry (`command`, optional `args`, `env`, `alwaysAllow`). `url` is rejected. |
+| `credentialHelper.helperCommand` | yes | Helper invocation — string (`"op read"`) or list (`[ "op" "read" ]`); the credential's `identifier` is appended as the final argument. |
+| `credentialHelper.credentials` | yes | Non-empty list of `{ name, identifier }` — `name` is the env var exported into the server process, `identifier` is the helper's lookup key (e.g. `op://Vault/Item/field`). |
+| `helperPackage` | no | Package providing the helper binary; defaults to `pkgs._1password-cli` and is added to the launcher's `runtimeInputs` so it resolves regardless of the harness's `PATH`. Override with a mock in checks. |
+| `wrapperName` | no | Launcher binary name; defaults to `credentialed-mcp-server`. |
+
+**Secret safety.** Credential *values* never appear in the Nix store, in any
+rendered config file, or in the provisioned workspace tree. Only names and
+identifiers (references) are materialised; values are captured from the
+helper's stdout at launch, exported into the server process's environment, and
+never logged. A failing helper aborts with a message naming the credential's
+`name` and `identifier` only.
+
+**Native mode required.** The launcher is a Nix store path, so
+`workspace.native = true` is required (the default). Non-native workspaces
+are rejected by the existing store-path check.
+
 ### `packages.<system>.hello`
 
 A sample shell-script package included as a starting point for adding real

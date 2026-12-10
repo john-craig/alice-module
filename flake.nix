@@ -114,6 +114,28 @@
       # See lib/fetchFromGithubEnterprise.nix for the full contract
       # (impurity, sandbox requirements, and hermetic overrides).
       # -----------------------------------------------------------------------
+      # -----------------------------------------------------------------------
+      # lib.mkCredentialedMcpServer
+      #
+      # Wrap a stdio MCP server so credentials resolved by a helper (e.g.
+      # `op read`) are exported at server start, keeping secrets out of
+      # rendered config files.
+      #
+      # Curried over pkgs — consistent with lib.mkWorkspace:
+      #
+      #   fn = alice.lib.mkCredentialedMcpServer pkgs;
+      #   fn { mcpServer = { command = "…"; args = []; env = {}; };
+      #        credentialHelper = { helperCommand = "op read";
+      #                             credentials = [{ name = "X"; identifier = "op://…"; }]; }
+      #        # helperPackage ? pkgs._1password-cli
+      #        # wrapperName  ? "credentialed-mcp-server"
+      #      } → < mcpServerType-shaped attrset >
+      #
+      # The stdio `command` is baked into the launcher; declared `args`/`env`
+      # pass through to the rendered config.  See spec credentialed-mcp-server.
+      # -----------------------------------------------------------------------
+      lib.mkCredentialedMcpServer = import ./lib/mkCredentialedMcpServer.nix;
+
       lib.fetchFromGithubEnterprise = import ./lib/fetchFromGithubEnterprise.nix {
         inherit nixpkgs;
       };
@@ -3161,6 +3183,215 @@ beta"
               fi
 
               echo "PASS: github-enterprise-fetcher-mode-normalization verified"
+              touch $out
+            '';
+
+          # ------------------------------------------------------------------
+          # credentialed-mcp-server-eval
+          #
+          # Evaluation-time validation for the mkCredentialedMcpServer
+          # wrapper: a valid call yields a store-path command with
+          # args/env/alwaysAllow preserved; invalid calls (url server,
+          # missing command, env collision, duplicate name, empty
+          # helperCommand) throw; list-form helperCommand and static env
+          # passthrough are covered as well.
+          # ------------------------------------------------------------------
+          credentialed-mcp-server-eval =
+            let
+              mkCred = import ./lib/mkCredentialedMcpServer.nix pkgs;
+              mkE = args: builtins.tryEval (let r = mkCred args; in r.command);
+              okStdio = mkE {
+                mcpServer = {
+                  command = "/bin/sh";
+                  args    = [ "-c" "echo hi" ];
+                  env     = { STATIC_A = "v"; };
+                  alwaysAllow = [ "tool_alpha" ];
+                };
+                credentialHelper = {
+                  helperCommand = "op read";
+                  credentials   = [{ name = "TOK"; identifier = "op://V/I/field"; }];
+                };
+              };
+              okListForm = mkE {
+                mcpServer = { command = "/bin/sh"; };
+                credentialHelper = {
+                  helperCommand = [ "op" "read" ];
+                  credentials   = [{ name = "TOK"; identifier = "op://V/I/field"; }];
+                };
+              };
+              failUrl = mkE {
+                mcpServer = { command = "/bin/sh"; url = "https://x"; };
+                credentialHelper = { helperCommand = "op read"; credentials = [{ name = "TOK"; identifier = "id"; }]; };
+              };
+              failNoCmd = mkE {
+                mcpServer = {};
+                credentialHelper = { helperCommand = "op read"; credentials = [{ name = "TOK"; identifier = "id"; }]; };
+              };
+              failCollision = mkE {
+                mcpServer = { command = "/bin/sh"; env = { TOK = "static"; }; };
+                credentialHelper = { helperCommand = "op read"; credentials = [{ name = "TOK"; identifier = "id"; }]; };
+              };
+              failDup = mkE {
+                mcpServer = { command = "/bin/sh"; };
+                credentialHelper = {
+                  helperCommand = "op read";
+                  credentials = [{ name = "TOK"; identifier = "id1"; } { name = "TOK"; identifier = "id2"; }];
+                };
+              };
+              failEmptyHelper = mkE {
+                mcpServer = { command = "/bin/sh"; };
+                credentialHelper = { helperCommand = ""; credentials = [{ name = "TOK"; identifier = "id"; }]; };
+              };
+              failEmptyName = mkE {
+                mcpServer = { command = "/bin/sh"; };
+                credentialHelper = { helperCommand = "op read"; credentials = [{ name = ""; identifier = "id"; }]; };
+              };
+              checks =
+                assert okStdio.success;
+                assert okListForm.success;
+                assert !failUrl.success;
+                assert !failNoCmd.success;
+                assert !failCollision.success;
+                assert !failDup.success;
+                assert !failEmptyHelper.success;
+                assert !failEmptyName.success;
+                assert pkgs.lib.hasPrefix "/nix/store/" okStdio.value;
+                let
+                  okEntry = mkCred {
+                    mcpServer = {
+                      command = "/bin/sh";
+                      args    = [ "-c" "echo hi" ];
+                      env     = { STATIC_A = "v"; };
+                      alwaysAllow = [ "tool_alpha" ];
+                    };
+                    credentialHelper = {
+                      helperCommand = "op read";
+                      credentials   = [{ name = "TOK"; identifier = "op://V/I/field"; }];
+                    };
+                  };
+                in
+                assert okEntry.args        == [ "-c" "echo hi" ];
+                assert okEntry.env        == { STATIC_A = "v"; };
+                assert okEntry.alwaysAllow == [ "tool_alpha" ];
+                true;
+            in
+            assert checks;
+            pkgs.runCommand "credentialed-mcp-server-eval" {} "touch $out";
+
+          # ------------------------------------------------------------------
+          # credentialed-mcp-server-end-to-end
+          #
+          # Provision through aliceLib.mkCredentialedMcpServer (proving
+          # _module.args injection) with mocked helpers, assert secret
+          # safety (sentinel absent from provisioned tree, identifiers
+          # present), then execute the rendered launch line and prove
+          # newline stripping, env/args passthrough, and the failing-helper
+          # named error message.
+          # ------------------------------------------------------------------
+          credentialed-mcp-server-end-to-end =
+            let
+              sentinel = "CRED-E2E-SENTINEL-9fK3t7qZ";
+              ident    = "op://Patents/Test/item-field";
+              ident2   = "op://Patents/Test/item-field-2";
+              e2eEngine = import ./modules/workspaces.nix {
+                inherit pkgs;
+                flakeRoot = self;
+              };
+              e2eCapBin = pkgs.writeShellScriptBin "capture-env" ''
+                printf '%s' "''${USPTO_API_KEY:-}"  > "''${ENV_DUMP:?}"
+                printf '%s' "''${STAT_ENV:-}"     > "''${ENV2_DUMP:?}"
+                printf '%s\n' "$@"                > "''${ARGS_DUMP:?}"
+              '';
+              e2eAgentModule = pkgs.writeText "e2e-agent.nix" ''
+                { pkgs, aliceLib, ... }:
+                {
+                  config.workspace.agent.mcpServers."patent-mcp" =
+                    aliceLib.mkCredentialedMcpServer {
+                      helperPackage = pkgs.writeShellScriptBin "mock-cred" "printf '%s\\n' '${sentinel}'";
+                      mcpServer = {
+                        command = "${e2eCapBin}/bin/capture-env";
+                        args    = [ "--verbose" ];
+                        env     = { STATIC_FLAG = "flag-v"; };
+                      };
+                      credentialHelper = {
+                        helperCommand = "mock-cred";
+                        credentials = [
+                          { name = "USPTO_API_KEY"; identifier = "${ident}"; }
+                          { name = "STAT_ENV";      identifier = "${ident2}"; }
+                        ];
+                      };
+                    };
+                }
+              '';
+              e2eWs = e2eEngine.mkWorkspaceConfig "e2e-test" (pkgs.writeText "e2e-ws.nix" ''
+                { ... }:
+                { workspaces."e2e-test" = {
+                    extraModules = [ ${e2eAgentModule} ];
+                    workspace.native = true;
+                    workspace.harnesses = [ "bob" "claude" "opencode" ];
+                  };
+                }
+              '') {};
+              failAgentModule = pkgs.writeText "fail-agent.nix" ''
+                { pkgs, aliceLib, ... }:
+                {
+                  config.workspace.agent.mcpServers."patent-mcp" =
+                    aliceLib.mkCredentialedMcpServer {
+                      helperPackage = pkgs.writeShellScriptBin "failing-cred" "exit 2";
+                      mcpServer = { command = "/bin/true"; };
+                      credentialHelper = {
+                        helperCommand = "failing-cred";
+                        credentials   = [{ name = "USPTO_API_KEY"; identifier = "op://V/I/f"; }];
+                      };
+                    };
+                }
+              '';
+              failWs = e2eEngine.mkWorkspaceConfig "fail-test" (pkgs.writeText "fail-ws.nix" ''
+                { ... }:
+                { workspaces."fail-test" = {
+                    extraModules = [ ${failAgentModule} ];
+                    workspace.native = true;
+                    workspace.harnesses = [ "bob" ];
+                  };
+                }
+              '') {};
+            in
+            pkgs.runCommand "credentialed-mcp-server-end-to-end" {
+              nativeBuildInputs = [ pkgs.jq e2eCapBin (e2eWs.provision pkgs) (failWs.provision pkgs) ];
+            } ''
+              set -euo pipefail
+              target=$(mktemp -d)
+              workspace-e2e-test "$target" > /dev/null
+              # Identifiers are baked into the launcher store path (referenced by mcp.json), not as separate files
+              launcher_pre="$(jq -r '.mcpServers."patent-mcp".command' "$target/.bob/mcp.json")"
+              grep -qF '${ident}'  "$launcher_pre" || { echo "FAIL: identifier ${ident} not in launcher"; exit 1; }
+              grep -qF '${ident2}' "$launcher_pre" || { echo "FAIL: identifier ${ident2} not in launcher"; exit 1; }
+              if grep -rqF '${sentinel}' "$target"; then echo "FAIL: SENTINEL leaked into provisioned tree"; exit 1; fi
+              launcher="$(jq -r '.mcpServers."patent-mcp".command' "$target/.bob/mcp.json")"
+              test -x "$launcher"
+              grep -qF '${ident}' "$launcher" || { echo "FAIL: identifier not in launcher"; exit 1; }
+              if grep -qF '${sentinel}' "$launcher"; then echo "FAIL: SENTINEL leaked into launcher"; exit 1; fi
+              grep -qF '"STATIC_FLAG":"flag-v"' "$target/.bob/mcp.json" || { echo "FAIL: static env missing"; cat "$target/.bob/mcp.json"; exit 1; }
+              for f in .bob/mcp.json .mcp.json; do
+                grep -qF -- '--verbose' "$target/$f" || { echo "FAIL: args missing in $f"; exit 1; }
+              done
+              grep -qF -- '--verbose' "$target/.opencode/opencode.json" || { echo "FAIL: opencode args"; exit 1; }
+              echo "[e2e] invoking launcher…"
+              env_dump=$(mktemp); args_dump=$(mktemp); env2_dump=$(mktemp)
+              ENV_DUMP="$env_dump" ARGS_DUMP="$args_dump" ENV2_DUMP="$env2_dump" \
+                "$launcher" --verbose
+              test "$(cat "$env_dump")"    = "${sentinel}" || { echo "FAIL: USPTO_API_KEY got=$(cat "$env_dump")"; exit 1; }
+              test "$(cat "$env2_dump")"   = "${sentinel}" || { echo "FAIL: STAT_ENV got=$(cat "$env2_dump")"; exit 1; }
+              grep -qF -- '--verbose' "$args_dump" || { echo "FAIL: mcp args not in launch line"; exit 1; }
+              echo "[e2e] launch line OK"
+              fail_target=$(mktemp -d)
+              workspace-fail-test "$fail_target" > /dev/null
+              fail_launcher="$(jq -r '.mcpServers."patent-mcp".command' "$fail_target/.bob/mcp.json")"
+              err="$(ENV_DUMP=/dev/null ARGS_DUMP=/dev/null ENV2_DUMP=/dev/null "$fail_launcher" 2>&1 || true)"
+              printf '%s' "$err" | grep -qF 'credential helper failed for USPTO_API_KEY' || { echo "FAIL: error message missing name: $err"; exit 1; }
+              printf '%s' "$err" | grep -qF 'op://V/I/f' || { echo "FAIL: error missing identifier: $err"; exit 1; }
+              if printf '%s' "$err" | grep -qF '${sentinel}'; then echo "FAIL: error leaked SENTINEL"; exit 1; fi
+              echo "PASS: credentialed-mcp-server verified"
               touch $out
             '';
         }

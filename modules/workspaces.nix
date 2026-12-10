@@ -1735,8 +1735,14 @@ let
                 in if base ? workspaces && base.workspaces ? ${name} && base.workspaces.${name} ? imports
                    then base // { workspaces.${name} = removeAttrs base.workspaces.${name} [ "imports" ]; }
                    else base; }
-            # Inject pkgs so extra modules can reference e.g. pkgs.git.
-            { _module.args = { inherit pkgs; }; }
+            # Inject pkgs and aliceLib (credentialed MCP wrapper, etc.) into modules.
+            { _module.args = {
+                inherit pkgs;
+                aliceLib = {
+                  mkCredentialedMcpServer =
+                    (import ../lib/mkCredentialedMcpServer.nix) pkgs;
+                };
+              }; }
           ]
           ++ lib.optional (nativeOverride != null) {
             config.workspace.native = lib.mkForce nativeOverride;

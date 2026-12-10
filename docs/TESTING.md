@@ -371,6 +371,19 @@ rm ~/.local/tmp/ghe-token
 
 ---
 
+## Credentialed MCP server checks
+
+`checks.<system>.credentialed-mcp-server-eval` and
+`checks.<system>.credentialed-mcp-server-end-to-end` cover
+`lib.mkCredentialedMcpServer` (all systems).
+
+| Check | Scenario | Passes when |
+|---|---|---|
+| `credentialed-mcp-server-eval` | valid call (stdio `command`, `args`/`env`/`alwaysAllow`) produces a store-path `command` with passthrough preserved; list-form `helperCommand` accepted; each invalid shape — `url` set, missing `command`, empty `helperCommand`, empty `name`/`identifier`, collision of a credential `name` with `mcpServer.env`, duplicate credential `name` — throws with a prefixed message | all `builtins.tryEval` probes match the expected accept/reject matrix |
+| `credentialed-mcp-server-end-to-end` | workspace declares a server via `aliceLib.mkCredentialedMcpServer` with `helperPackage` mocked to emit a sentinel (with trailing newline) and `workspace.harnesses = [ "bob" "claude" "opencode" ]`; provision into a temp dir, then separately exercise a failing helper | identifiers appear in the launcher; the sentinel appears in no provisioned/rendered file; executing the rendered launch line exports the credential as the newline-stripped sentinel and passes declared `args`/`env` through; a failing helper aborts non-zero with a message naming the credential `name` and `identifier` and leaking no value |
+
+---
+
 ## Docker tests
 
 Tests covering Docker image build and runtime (Tests 2–9) have moved to
